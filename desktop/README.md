@@ -68,29 +68,29 @@ deleting the extracted folder does not delete your sessions and credentials in `
 
 ## Run from source
 
-Needs Node 22.12 or later and `freehand` installed (`freehand --version` works in a terminal).
+Needs Bun 1.3 or later, Node 22.12 or later for Electron, and `freehand` installed (`freehand --version` works).
 
 ```bash
 cd desktop
-npm install
-npm start          # FREEHAND_BIN=/path/to/freehand npm start   uses a particular build
-npm run smoke      # loads the page in a hidden window, prints one JSON line about it, quits
+bun install
+bun start          # FREEHAND_BIN=/path/to/freehand bun start   uses a particular build
+bun run smoke      # loads the page in a hidden window, prints one JSON line about it, quits
 ```
 
-`npm start` reads UI files from this checkout's `src/freehand/web/`, including when the background service is busy
+`bun start` reads UI files from this checkout's `src/freehand/web/`, including when the background service is busy
 and still running an older build. Reopen or reload the window after UI edits. Authentication and API requests still
 go to the shared service, so running turns and terminals keep working. Packaged apps use their bundled UI snapshot;
 Python/backend edits take effect when the service can restart after its running work finishes.
 
-`FREEHAND_DESKTOP_SHOT=/path/to/window.png npm run smoke` also saves a picture of the window.
+`FREEHAND_DESKTOP_SHOT=/path/to/window.png bun run smoke` also saves a picture of the window.
 
 ## Build the app
 
 ```bash
-npm run app        # desktop/dist/mac-arm64/Freehand.app (or the unpacked app for your system); no installer
+bun run app        # desktop/dist/mac-arm64/Freehand.app (or the unpacked app for your system); no installer
 ```
 
-`npm run app` is a development build: macOS uses an ad-hoc signature with hardened runtime disabled so Electron's
+`bun run app` is a development build: macOS uses an ad-hoc signature with hardened runtime disabled so Electron's
 frameworks can load without a Developer ID team. Do not distribute this build as a signed release.
 A reply that finishes while the app is in the background is announced by Freehand's own card in the top right
 corner (`notice.js`, `notice.html`), not a system notification: macOS delivers none to a build without an Apple
@@ -104,7 +104,7 @@ build tools on its Ubuntu x64 runner. Windows builds produce an NSIS installer (
 no additional system tools are required on Windows.
 
 ```bash
-npm run dist       # dmg and zip on macOS, AppImage, deb and rpm on Linux, NSIS installer and zip on Windows, in desktop/dist/
+bun run dist       # dmg and zip on macOS, AppImage, deb and rpm on Linux, NSIS installer and zip on Windows, in desktop/dist/
 ```
 
 `build/icon.png` is the logo's square icon, edge to edge, for Linux and Windows. `build/icon-mac.png` is the same
@@ -140,13 +140,13 @@ requires uv, Node and the target OS/architecture:
 
 ```sh
 cd desktop
-npm ci
-npm run app                 # bundle CLI, then unpacked Electron app
-npm run dist                # bundle CLI, then installers
+bun install
+bun run app                 # bundle CLI, then unpacked Electron app
+bun run dist                # bundle CLI, then installers
 ```
 
 `bundle:cli` uses PyInstaller and collects only package code/resources, never a user's home or credentials.
-`npm run app` supplies development-only signing flags via `scripts/dev-app.js`. `npm run dist` does not use them:
+`bun run app` supplies development-only signing flags via `scripts/dev-app.js`. `bun run dist` does not use them:
 release installers keep hardened runtime and notarization enabled. Do not distribute a development build as a release.
 
 ### Release and update channels

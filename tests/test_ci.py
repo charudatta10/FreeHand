@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -348,27 +347,6 @@ def test_chrome_entrypoint_exports_prepared_path_before_browser_health_check(tmp
     assert 'FREEHAND_CHROME: ${{ steps.chrome.outputs.chrome-path }}' not in workflow
 
 
-def test_npm_audit_resolves_npm_command_cross_platform(tmp_path, monkeypatch):
-    """npm must be resolved to a runnable command: Windows has npm.cmd, not npm."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('npm_audit', ROOT / '.github/scripts/npm_audit.py')
-    npm_audit = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(npm_audit)
-
-    (tmp_path / 'package-lock.json').write_text('{"lockfileVersion": 2}', encoding='utf-8')
-
-    calls = []
-
-    def mock_run(cmd, **kwargs):
-        calls.append(cmd)
-        return SimpleNamespace(returncode=0, stdout='{"vulnerabilities": {}}', stderr='')
-
-    monkeypatch.setattr(subprocess, 'run', mock_run)
-    monkeypatch.setattr(sys, 'argv', ['npm_audit.py'])
-    monkeypatch.chdir(tmp_path)
-
-    npm_audit.main(tmp_path)
-
-    assert calls, 'npm audit should have been called'
-    assert calls[0][0] == (shutil.which('npm') or 'npm')
-    assert shutil.which(calls[0][0]) is not None, f"Resolved npm command '{calls[0][0]}' is not runnable"
+def test_desktop_ci_uses_bun_audit():
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+    assert 'bun audit --audit-level=moderate --ignore GHSA-c6wh-w8c3-cv3g' in workflow
