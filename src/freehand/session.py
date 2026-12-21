@@ -16,7 +16,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
-from freehand import modelmetadata
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+from freehand import modelmetadata, safepath
 from freehand.runtime import auth, imagefiles, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 from freehand.runtime.filelock import Busy, release as release_lock, take as take_lock
@@ -48,7 +53,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "image_max_bytes", "model_options", "service_tier")
-PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
+INSTRUCTION_FALLBACKS = ["CLAUDE.md"]          # setting `instruction_fallbacks`: read when a directory has no AGENTS.md
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
 SERVICES: dict[str, dict[str, Any]] = {
@@ -747,28 +752,74 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     return new
 
 
+@contextlib.contextmanager
+def _file_lock(d: Path, name: str, *, shared: bool = False) -> Iterator[None]:
+    # A session that never ran has no locks yet. Create them only inside the managed session folder.
+    lock = safepath.check_within(sessions_dir(), d / ".state" / name)
+    lock.parent.mkdir(exist_ok=True)
+    if fcntl is None:
+        import _winapi
+        import msvcrt
+
+        # Allow deletion by the lock holder. Checkpoints share read access with each other,
+        # while deletion requires exclusive access. Session locks also coordinate with the agent's byte lock.
+        read, write, delete = 1, 2, 4
+        sharing = delete | (read if shared else 0)
+        if name == "session.lock":
+            sharing |= read | write
+        access = _winapi.GENERIC_READ if shared else _winapi.GENERIC_READ | _winapi.GENERIC_WRITE
+        try:
+            handle = _winapi.CreateFile(str(lock), access, sharing, 0, 4, 0, 0)  # OPEN_ALWAYS
+        except OSError as exc:
+            if exc.winerror == 32 and name == "checkpoint.lock":
+                raise RuntimeError("A file checkpoint or deletion is in progress. Try again shortly.") from None
+            raise
+        with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY if shared else os.O_RDWR),
+                       "r" if shared else "r+") as f:
+            if name == "checkpoint.lock":
+                yield
+                return
+            try:
+                take_lock(f, blocking=False)
+            except Busy:
+                raise RuntimeError("the model is working in that session in another Freehand; stop it there "
+                                   "first") from None
+            try:
+                yield
+            finally:
+                release_lock(f)
+        return
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as f:
+        try:
+            fcntl.flock(f, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if name == "checkpoint.lock":
+                raise RuntimeError("A file checkpoint or deletion is in progress. Try again shortly.") from None
+            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
+                               "first") from None
+        yield
+
+
+def checkpointing(d: Path) -> contextlib.AbstractContextManager[None]:
+    # Several text turns can finish before their checkpoints. Don't block the next model call.
+    return _file_lock(d, "checkpoint.lock", shared=True)
+
+
+@contextlib.contextmanager
+def locked(d: Path) -> Iterator[None]:
+    """Keep the session idle, including checkpoint callbacks still writing after a text reply."""
+    with _file_lock(d, "session.lock"), _file_lock(d, "checkpoint.lock"):
+        yield
+
+
 def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
-    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
-    (d / ".state").mkdir(exist_ok=True)
-    f = open(d / ".state" / "session.lock", "a+")
-    try:
-        try:
-            take_lock(f, blocking=False)
-        except Busy:
-            f.close()
-            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                               "first") from None
-        # Release the lock and close the file BEFORE moving the directory.
-        # On Windows, a directory cannot be moved if any file in it is open.
-        release_lock(f)
-        f.close()
-        return _move_to_trash(d)
-    except Exception:
-        # If anything goes wrong after closing, the file is already closed.
-        raise
+    with locked(d):
+        if os.name != "nt":
+            return _move_to_trash(d)
+    # Windows requires closing the lock files before moving their parent directory.
+    return _move_to_trash(d)
 
 
 def _move_to_trash(d: Path) -> Path:
@@ -994,8 +1045,16 @@ def project_files(cwd: Path) -> list[Path]:
     root = git_root(cwd) or cwd
     dirs = [cwd] + [p for p in cwd.parents if root == p or root in p.parents]
     found = []
+    fallbacks = read_settings().get("instruction_fallbacks", INSTRUCTION_FALLBACKS)
+    if not isinstance(fallbacks, list):
+        fallbacks = INSTRUCTION_FALLBACKS
+    names = ["AGENTS.md"]
+    for n in fallbacks:
+        # plain, visible file names only: no separators, `.`/`..`, hidden names or absolute paths
+        if isinstance(n, str) and n and Path(n).name == n and not n.startswith(".") and "\\" not in n and n not in names:
+            names.append(n)
     for d in reversed(dirs):
-        for name in PROJECT_FILES:
+        for name in names:
             if (d / name).is_file():
                 found.append(d / name)
                 break
