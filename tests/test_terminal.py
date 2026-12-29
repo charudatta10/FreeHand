@@ -2,6 +2,7 @@
 area at narrow widths, signing in from inside a session, and /mcp, /diff, /copy, /help and /status."""
 from __future__ import annotations
 
+import os
 import io
 import json
 import stat
@@ -21,7 +22,7 @@ from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 from rich.text import Text
 
-from fakes import FakeResponses, call, say, edit_files_command
+from fakes import FakeResponses, call, say
 from repl_driver import Driver, wait_until
 from test_mcp import STDIO_SERVER
 from freehand import brand, meter, session, style, tui, ui
@@ -49,8 +50,6 @@ class Session(Driver):
         self.app = ui.Interactive(session_dir, cwd, console=Console(file=self.buf, force_terminal=False, width=120),
                                   pt_input=self.inp, pt_output=DummyOutput())
         self.rc = None
-        self._closed = False
-        Driver._live.append(self)
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -212,6 +211,18 @@ def test_code_blocks_use_the_palette_on_a_dark_and_on_a_light_terminal():
         assert "48;2" not in out                                                      # on the terminal's own ground
 
 
+def test_an_answer_sent_while_the_model_works_waits_as_what_was_said(tmp_path):
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+                         console=Console(file=io.StringIO(), width=80))
+    app.turn_t0 = time.time() - 5
+    app.renderer.asked["0123456789ab"] = ["Export format?", "File name?"]
+    app.queued = ["Reply to 0123456789ab:\nExport format?\nCSV\nFile name?\nreport.csv"]
+    waiting = plain(app.activity()).split("\n")[-1]
+    assert waiting == " │  ↳ CSV · report.csv · at the next step · ↑ takes it back"   # not the form the model reads
+    app.queued = ["Reply to 0123456789ab:\nSkipped."]
+    assert plain(app.activity()).split("\n")[-1].startswith(" │  ↳ Skipped · at the next step")
+
+
 def test_the_activity_line_names_the_running_command_and_times_it(tmp_path, monkeypatch):
     app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
                          console=Console(file=io.StringIO(), width=60))
@@ -371,9 +382,8 @@ def test_a_first_start_without_credentials_offers_the_ways_to_sign_in_and_takes_
     drv.send("sk-ant-never-shown\r")
     drv.back()
     assert providers.api_key("ANTHROPIC_API_KEY") == "sk-ant-never-shown"
-    # On Windows, file permissions are different; accept 0o600 (POSIX) or 0o666 (Windows default)
-    auth_mode = stat.S_IMODE((isolated_home / "auth.json").stat().st_mode)
-    assert auth_mode in (0o600, 0o666), f"Unexpected auth.json permissions: {oct(auth_mode)}"
+    if os.name != "nt":  # no mode bits on Windows: the profile directory keeps it private
+        assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
     assert "Anthropic API key saved in" in drv.out and "New sessions use Anthropic" in drv.out
     cfg = drv.app.agent.cfg                                       # the session that had no key gave way to one that has
     assert cfg["provider"] == "anthropic" and session.credentials_problem(cfg) is None
@@ -477,7 +487,7 @@ def test_a_first_start_can_pick_azure_openai_and_name_its_resource_and_deploymen
 def test_a_first_start_can_pick_vertex_ai_and_only_its_project_is_asked_for(tmp_path, isolated_home, monkeypatch):
     gcloud = tmp_path / "gcloud"
     gcloud.mkdir()
-    (gcloud / "application_default_credentials.json").write_text("{}", encoding="utf-8")
+    (gcloud / "application_default_credentials.json").write_text("{}")
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(gcloud))
     for name in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT"):
         monkeypatch.delenv(name, raising=False)
@@ -623,7 +633,7 @@ def test_status_names_the_credentials_and_counts_mcp_servers_and_skills(tmp_path
     session.save_setting("mcp_servers", {"files": {"command": "x"}, "docs": {"url": "http://127.0.0.1:9/mcp"}})
     skill = isolated_home / "skills" / "release"
     skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("---\nname: release\ndescription: Cut a release\n---\n", encoding="utf-8")
+    (skill / "SKILL.md").write_text("---\nname: release\ndescription: Cut a release\n---\n")
     d = session.create(tmp_path, interactive=True)
     app = ui.Interactive(d, tmp_path, pt_output=DummyOutput(), console=Console(file=io.StringIO(), width=120))
     app.status()
@@ -636,7 +646,7 @@ def test_status_names_the_credentials_and_counts_mcp_servers_and_skills(tmp_path
 
 def test_mcp_lists_the_servers_and_the_tools_of_the_one_picked(tmp_path, monkeypatch):
     script = tmp_path / "fake_mcp.py"
-    script.write_text(STDIO_SERVER, encoding="utf-8")
+    script.write_text(STDIO_SERVER)
     session.save_setting("api_base", "http://127.0.0.1:9/v1")
     drv = Session(session.create(tmp_path, interactive=True), tmp_path)
     drv.back()
@@ -649,7 +659,8 @@ def test_mcp_lists_the_servers_and_the_tools_of_the_one_picked(tmp_path, monkeyp
     drv.send("\r")
     said(drv, "files · ")
     said(drv, "fail  Always fails.")
-    assert "· 2 tools" in drv.out and "echo  Say it back." in drv.out and "Second line." not in drv.out
+    assert "· 2 tools" in " ".join(drv.out.split())                     # a long path to the script wraps the line
+    assert "echo  Say it back." in drv.out and "Second line." not in drv.out
     drv.back()
     drv.send("/mcp gone\r")
     said(drv, "gone: could not start")
@@ -659,18 +670,13 @@ def test_mcp_lists_the_servers_and_the_tools_of_the_one_picked(tmp_path, monkeyp
     drv.quit()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="git bash fork issue on Windows with Git for Windows (MSYS fork issue)")
 def test_diff_shows_what_the_files_changed_since_the_last_message(tmp_path):
     work = tmp_path / "work"                           # not the folder that holds the sessions
     work.mkdir()
-    (work / "main.py").write_text("print('hi')\nprint('bye')\n", encoding="utf-8")
-    (work / "old.txt").write_text("old\n", encoding="utf-8")
-    cmd = edit_files_command(work, {
-        "main.py": "print('hello')\nprint('bye')\n",
-        "notes.md": "notes\n",
-        "old.txt": None,  # delete
-    })
-    srv = FakeResponses([[call("bash", 1, command=cmd)], [say("Changed.")]])
+    (work / "main.py").write_text("print('hi')\nprint('bye')\n")
+    (work / "old.txt").write_text("old\n")
+    srv = FakeResponses([[call("bash", 1, command="printf \"print('hello')\\nprint('bye')\\n\" > main.py; "
+                                                  "echo notes > notes.md; rm old.txt")], [say("Changed.")]])
     try:
         session.save_setting("api_base", srv.url)
         drv = Driver(session.create(work, interactive=True), work)
@@ -693,7 +699,7 @@ def test_diff_shows_what_the_files_changed_since_the_last_message(tmp_path):
                                                      ["D", "old.txt", "−1"]]
     assert lines[5:10] == ["  main.py", "  @@ -1,2 +1,2 @@", "  -print('hi')", "  +print('hello')", "   print('bye')"]
     assert "  +notes" in lines and "index " not in "\n".join(lines) and "+++" not in "\n".join(lines)
-    assert (work / "main.py").read_text(encoding="utf-8") == "print('hello')\nprint('bye')\n"         # looking changes nothing
+    assert (work / "main.py").read_text() == "print('hello')\nprint('bye')\n"         # looking changes nothing
 
 
 def test_copy_puts_the_models_last_reply_on_the_clipboard(tmp_path, monkeypatch):
@@ -722,7 +728,7 @@ def test_a_new_session_keeps_the_folders_trust_and_a_mistyped_command_is_not_sen
         drv = Driver(d, tmp_path)
         drv.send("/new\r")
         said(drv, "New session ")
-        cfg = json.loads((drv.app.dir / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads((drv.app.dir / "config.json").read_text())
         assert drv.app.dir != d and cfg["project_instructions"] is False
         drv.send("/modle\r")
         said(drv, "No command /modle. Did you mean /model? /help lists them")

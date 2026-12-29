@@ -41,9 +41,6 @@ const context = vm.createContext({
     if (name === "node:path") return nativePath;
     if (name === "node:os") return require(name);
     if (name === "./package.json" || name === "./recovery") return {};
-    if (name === "./cli") return {
-      discoverCli: () => null, stop: () => {}, getInstallHelp: () => "", developmentBin: () => null,
-    };
     if (name === "./notice") {
       return { createNotices: () => ({ show() {}, clear() {}, resized() {}, clicked() {}, close() {} }) };
     }
@@ -60,7 +57,7 @@ vm.runInNewContext(fs.readFileSync(path.join(root, "preload.js"), "utf8"), {
     return {
       contextBridge: { exposeInMainWorld: (_, value) => { bridge = value; } },
       webUtils: { getPathForFile(file) { if (!files.has(file)) throw Error("Not a File"); return files.get(file); } },
-      ipcRenderer: { invoke(channel, ...args) {
+      ipcRenderer: { on() {}, invoke(channel, ...args) {
         return handlers.get(channel)({ sender: window.webContents, senderFrame: { url: origin } }, ...args);
       } },
     };

@@ -60,7 +60,7 @@ def test_summary_and_continuation_use_current_provider_and_preserve_tail(tmp_pat
         assert c.text(a.items[0]["content"]) == c.PREFIX + "checkpoint" + c.SUFFIX
         archives = list(a.out_dir.glob("compaction-*.json"))
         assert len(archives) == 1
-        assert json.loads(archives[0].read_text(encoding="utf-8"))["items"] == original
+        assert json.loads(archives[0].read_text())["items"] == original
         assert a.meta["model_calls"] == 2
         assert a.meta["input_tokens"] >= 2000
         assert [x for x in events if x[0] == "compaction"]
@@ -68,7 +68,7 @@ def test_summary_and_continuation_use_current_provider_and_preserve_tail(tmp_pat
         assert "checkpoint" not in streamed
         assert "finished" in streamed
         assert c.context_tokens(a) >= a.meta["last_context_tokens"]
-        records = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+        records = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
         assert len([r for r in records if r.get("purpose") == "compaction"]) == 1
     finally:
         server.close()
@@ -102,6 +102,104 @@ def test_anthropic_continues_after_compaction_without_stale_thinking(tmp_path):
         assert json.loads(archive.read_text())["items"] == original
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("rejected", ["image", "reasoning"])
+def test_recover_compacted_tail_once_across_three_messages(tmp_path, rejected):
+    provider = providers.RESPONSES if rejected == "image" else providers.CHAT
+    a, mod = agent(tmp_path, provider=provider, max_turns=4)
+    if rejected == "image":
+        a.items[-1]["content"].append({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="})
+        marker, error = "input_image", "Invalid image: could not process image"
+    else:
+        a.items.append({"role": "assistant", "content": "recent progress", "reasoning_content": "stale"})
+        marker, error = "reasoning_content", "Invalid reasoning signature"
+    original = copy.deepcopy(a.items)
+    a.save_transcript()
+    requests = []
+
+    def respond():
+        if a._compacting:
+            requests.append("summary")
+        elif marker in json.dumps(a.items):
+            requests.append("rejected")
+            raise mod.ModelError(400, error)
+        else:
+            requests.append("reply")
+        output = [say("ok")] if provider == providers.RESPONSES else {"role": "assistant", "content": "ok"}
+        return {"status": "completed", "output": output, "usage": {"input_tokens": 100}}
+
+    a.call_model = respond
+    replies = []
+    for i in range(3):
+        if i:
+            a.queue_message(f"follow up {i}")
+        replies.append(a.run_turn(interactive=True)[0])
+    assert requests == ["summary", "rejected", "reply", "reply", "reply"]
+    assert replies == ["replied"] * 3
+    assert marker not in json.dumps(transcript(a.h))
+    assert "recent request" in json.dumps(a.items) and "follow up 2" in json.dumps(a.items)
+    archive, = a.out_dir.glob("compaction-*.json")
+    assert json.loads(archive.read_text())["items"] == original
+
+
+def test_compaction_changes_only_old_responses_reasoning_not_tool_history(tmp_path):
+    server = FakeResponses([[say("earlier")], [say("checkpoint")], [call("bash", 2, command="true")], [say("ok")]])
+    try:
+        a, _ = agent(tmp_path, server.url)
+        old = {"type": "reasoning", "summary": [], "encrypted_content": "old prefix"}
+        tool = call("bash", 1, command="echo progress")
+        tail = [say("progress"), tool, a.provider.tool_result(tool["call_id"], "result" * 200)]
+        a.items.extend([old, *tail])
+        a.save_transcript()
+        assert a.run_turn(interactive=True) == ("replied", "ok")
+        first, second = [request["input"] for request in server.requests if request.get("tools")]
+        assert all(item["type"] != "reasoning" for item in first)
+        assert transcript(a.h)[1:4] == tail
+        assert [item["encrypted_content"] for item in second if item["type"] == "reasoning"] == ["enc2"]
+        archive, = a.out_dir.glob("compaction-*.json")
+        assert json.loads(archive.read_text())["items"][-4:] == [old, *tail]
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("switch_model", [False, True])
+def test_failed_repair_keeps_images_and_skips_only_the_same_summary_on_resume(tmp_path, switch_model):
+    a, mod = agent(tmp_path, max_turns=4)
+    a.items[-1]["content"].append({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="})
+    a.save_transcript()
+    original = copy.deepcopy(a.items)
+    seen = []
+
+    def reject():
+        if a._compacting:
+            seen.append("summary")
+            return {"status": "completed", "output": [say("checkpoint")]}
+        if "input_image" in json.dumps(a.items):
+            seen.append("image")
+            raise mod.ModelError(400, "Invalid image")
+        seen.append("other")
+        raise mod.ModelError(400, "messages.1.content: invalid type")
+
+    a.call_model = reject
+    assert a.run_turn(interactive=True)[0] == "error"
+    assert seen == ["summary", "image", "other"]
+    assert transcript(a.h) == original
+    resumed = mod.Agent(a.h)
+    assert resumed.start()
+    resumed.queue_message("try again")
+    if switch_model:
+        resumed.cfg["model"] = "other-model"
+    calls = []
+
+    def reply():
+        calls.append(resumed._compacting)
+        return {"status": "completed", "output": [say("ok")], "usage": {"input_tokens": 100}}
+
+    resumed.call_model = reply
+    assert resumed.run_turn(interactive=True) == ("replied", "ok")
+    assert calls == ([True, False] if switch_model else [False])
+    assert "rejected_compaction" not in resumed.meta
 
 
 @pytest.mark.parametrize("mode", ["threshold", "fallback", "overflow"])
@@ -313,7 +411,7 @@ def test_concurrent_transcript_edit_wins(tmp_path):
     a, _ = agent(tmp_path)
     changed = [user("edit while the summary request runs")]
     def respond():
-        (a.h / "transcript.json").write_text(json.dumps({"items": changed}), encoding="utf-8")
+        (a.h / "transcript.json").write_text(json.dumps({"items": changed}))
         return {"status": "completed", "output": [say("checkpoint")]}
     a.call_model = respond
     assert not a.compact_context()
@@ -324,7 +422,7 @@ def test_concurrent_transcript_edit_wins(tmp_path):
 def test_runtime_stays_python39_compatible():
     for name in ("agent.py", "compaction.py"):
         path = Path(__file__).parents[1] / "src" / "freehand" / "runtime" / name
-        ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 9))
+        ast.parse(path.read_text(), feature_version=(3, 9))
 
 
 @pytest.mark.parametrize("error", ["maximum context length exceeded", "prompt is too long",
@@ -499,7 +597,7 @@ def test_with_summaries_off_a_fallback_waits_for_the_window_edge(tmp_path):
     a.cfg["context_window"] = before + 999
     assert a.compact_context() and seen == [True]
     assert c.text(a.items[0]["content"]).startswith(c.PREFIX)
-    event = [e for e in map(json.loads, (a.log_dir / "journal.jsonl").read_text(encoding="utf-8").splitlines())
+    event = [e for e in map(json.loads, (a.log_dir / "journal.jsonl").read_text().splitlines())
              if e["kind"] == "compaction"][-1]
     assert event["reason"] == "fallback" and event["fallback"] is True
     from freehand import ui
@@ -513,13 +611,37 @@ def test_fallback_needs_a_known_window_before_the_overflow(tmp_path):
     assert not a.compact_context() and seen == []
 
 
-def test_fallback_summarizes_once_on_overflow_then_retries(tmp_path):
+@pytest.mark.parametrize("detail", ["Request Entity Too Large", "Payload too large (independent of context window)"])
+def test_http_413_preserves_images_without_summarizing_or_retrying(tmp_path, detail):
+    server = FakeChat([("error", 413, {"error": {"message": detail}})])
+    try:
+        a, _ = agent(tmp_path, server.url, providers.CHAT, context_window=1048576, compaction={"enabled": False})
+        image = {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+        a.items.append(a.provider.user([image]))
+        a.save_transcript()
+        original = copy.deepcopy(a.items)
+        status, message = a.run_turn(interactive=True)
+        assert len(server.requests) == 1
+        assert status == "error" and "HTTP 413" in message and detail in message
+        assert "images" in message and "attachments" in message
+        assert a.items == transcript(a.h) == original
+        assert not list(a.out_dir.glob("compaction-*.json"))
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("status, body", [
+    (400, "prompt is too long"),
+    (413, "Copilot prompt token limit exceeded (205,000 > 200,000 tokens)."),
+    (413, json.dumps({"error": {"code": "context_length_exceeded"}})),
+])
+def test_fallback_summarizes_once_on_overflow_then_retries(tmp_path, status, body):
     a, mod = agent(tmp_path, compaction={"enabled": False})
     seen = []
     def respond():
         seen.append(a._compacting)
         if len(seen) == 1:
-            raise mod.ModelError(400, "prompt is too long")
+            raise mod.ModelError(status, body)
         return {"status": "completed", "output": [say("checkpoint" if a._compacting else "finished")],
                 "usage": {"input_tokens": 100, "output_tokens": 20}}
     a.call_model = respond

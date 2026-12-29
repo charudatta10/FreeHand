@@ -11,15 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
 
-def read_text(path):
-    """Read a repository file as UTF-8; the Windows default codec fails on the non-ASCII text."""
-    return path.read_text(encoding="utf-8")
-
-
-def test_desktop_package_and_lockfile_versions_match_the_cli():
-    package = json.loads(read_text(ROOT / "desktop" / "package.json"))
+def test_desktop_package_matches_the_cli_and_lockfile():
+    package = json.loads((ROOT / "desktop" / "package.json").read_text())
     assert package["version"] == __version__
-    assert '"name": "freehand-desktop"' in read_text(ROOT / "desktop" / "bun.lock")
+    assert '"name": "freehand-desktop"' in (ROOT / "desktop" / "bun.lock").read_text(encoding="utf-8")
 
 
 def job(source, name):
@@ -30,7 +25,7 @@ def job(source, name):
 
 @pytest.mark.parametrize("workflow,publisher", [("release.yml", "pypi"), ("desktop-release.yml", "package")])
 def test_publishers_require_the_shared_checks_on_the_release_ref(workflow, publisher):
-    source = read_text(WORKFLOWS / workflow)
+    source = (WORKFLOWS / workflow).read_text()
     checks = job(source, "checks")
     assert checks.strip() == "uses: ./.github/workflows/ci.yml"
     publishing = job(source, publisher)
@@ -40,7 +35,7 @@ def test_publishers_require_the_shared_checks_on_the_release_ref(workflow, publi
 
 
 def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dependencies():
-    source = read_text(WORKFLOWS / "ci.yml")
+    source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
     assert "os: [ubuntu-latest, macos-latest, windows-latest]" in tests
@@ -51,48 +46,53 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
         assert command in quality
     browser = job(source, "browser")
     assert "--suite=browser --require-browser" in browser
-    assert "os: [ubuntu-latest, macos-latest]" in browser
-    assert "shard: [1, 2, 3]" in browser
-    assert "--shard=${{ matrix.shard }}/3" in browser
+    entries = re.findall(r"- \{os: ([\w-]+), shard: (\d+), total: (\d+)\}", browser)
+    expected = [(os, str(index), str(count))
+                for os, count in [('ubuntu-latest', 3), ('macos-latest', 4), ('windows-latest', 1)]
+                for index in range(1, count + 1)]
+    assert sorted(entries) == sorted(expected)
+    assert "--shard=${{ matrix.shard }}/${{ matrix.total }}" in browser
     assert "--python 3.9" in job(source, "runtime-python39")
     assert 'sh install.sh' in job(source, "install-script")
     dependencies = job(source, "desktop-dependencies")
     commands = ("bun install --frozen-lockfile", "bun audit --audit-level=moderate",
-                "bun run test:build-deps", "bun run test:updates", "bun run test:cli")
+                "bun run test:build-deps", "bun run test:updates")
     positions = [dependencies.index(command) for command in commands]
     assert positions == sorted(positions)
     assert "--omit" not in dependencies
     assert "continue-on-error" not in source
-    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in dependencies
-    assert "shell: bash" in dependencies
 
 
 def test_lockfile_excludes_the_reported_vulnerable_build_dependencies():
-    lock = read_text(ROOT / "desktop" / "bun.lock")
-    assert '"cross-spawn@7.1.2"' in lock
-    assert '"minimatch@11.0.10"' in lock
+    lock = (ROOT / "desktop" / "bun.lock").read_text(encoding="utf-8")
+    seen = set()
+    for name, number in re.findall(r'\["(minimatch|cross-spawn)@(\d+\.\d+\.\d+)"', lock):
+        seen.add(name)
+        version = tuple(map(int, number.split(".")))
+        if name == "cross-spawn":
+            assert version >= (7, 1, 0), (name, version)
+        else:
+            assert version < (7, 0, 0) or version >= (11, 0, 1), (name, version)
+    assert seen == {"minimatch", "cross-spawn"}
 
 
 def test_desktop_build_node_requirement_matches_the_toolchain_and_docs():
-    package = json.loads(read_text(ROOT / "desktop" / "package.json"))
+    package = json.loads((ROOT / "desktop" / "package.json").read_text())
     assert package["engines"]["node"] == ">=22.12.0"
     for workflow in ("ci.yml", "desktop-release.yml"):
-        source = read_text(WORKFLOWS / workflow)
-        assert "bun-version: '1.3.5'" in source or 'bun-version: "1.3.5"' in source
-    for name in ("README.md", "README.zh-CN.md"):
-        source = read_text(ROOT / name)
+        source = (WORKFLOWS / workflow).read_text()
+        assert re.search(r"node-version: [\"']22[\"']", source)
+        assert not re.search(r"node-version: [\"']20[\"']", source)
+    for name in ("README.md", "README.zh-CN.md", "desktop/README.md"):
+        source = (ROOT / name).read_text(encoding="utf-8")
         assert "Node 22.12" in source
-        assert "coming soon" in source and "Linux" in source
-    desktop_readme = read_text(ROOT / "desktop/README.md")
-    assert "Node 22.12" in desktop_readme
-    assert "Windows" in desktop_readme
-    assert "coming soon" not in desktop_readme
+        assert "coming soon" not in source and "Linux" in source and "Windows" in source and "x64" in source
 
 
 def test_workflows_declare_least_privilege_permissions_and_pin_third_party_actions():
     sha_ref = re.compile(r"uses:\s+[\w.-]+/[\w.-]+@[0-9a-f]{40}\b")
     for path in sorted(WORKFLOWS.glob("*.yml")):
-        source = read_text(path)
+        source = path.read_text()
         assert re.search(r"(?m)^permissions:\n  contents: read\n", source), path.name
         for line in source.splitlines():
             stripped = line.strip()
@@ -100,22 +100,22 @@ def test_workflows_declare_least_privilege_permissions_and_pin_third_party_actio
                 if "./.github/" in stripped:
                     continue
                 assert sha_ref.search(stripped), (path.name, stripped)
-    desktop_release = read_text(WORKFLOWS / "desktop-release.yml")
+    desktop_release = (WORKFLOWS / "desktop-release.yml").read_text()
     assert "APPLE_API_KEY_PATH" not in desktop_release
     assert re.search(r"(?ms)allow_unsigned:.*?default:\s*false\b", desktop_release)
     assert "if: runner.os == 'macOS' && !inputs.allow_unsigned" in desktop_release
 
 
 def test_signing_secrets_reach_only_the_macos_build_and_publish_drops_checkout_credentials():
-    source = read_text(WORKFLOWS / "desktop-release.yml")
+    source = (WORKFLOWS / "desktop-release.yml").read_text()
     package = job(source, "package")
     job_env = re.search(r"(?ms)^    env:\n(.*?)^    steps:", package).group(1)
-    assert "secrets." not in job_env                            # not to uv sync, Bun install or the tests
+    assert "secrets." not in job_env                            # not to uv sync, bun install --frozen-lockfile or the tests
     build = re.search(r"(?ms)^      - name: Build self-contained CLI and installers\n(.*?)(?=^      - )", package)
     assert build
     for name in ("MAC_CSC_LINK", "MAC_CSC_KEY_PASSWORD", "APPLE_API_KEY_ID", "APPLE_API_ISSUER"):
         assert f"runner.os == 'macOS' && secrets.{name}" in build.group(1)
-    assert package.index("bun install") < package.index("secrets.MAC_CSC_LINK")
+    assert package.index("bun install --frozen-lockfile") < package.index("secrets.MAC_CSC_LINK")
     publish = job(source, "publish")
     checkout = publish.split("- uses: actions/checkout", 1)[1].split("- ", 1)[0]
     assert "persist-credentials: false" in checkout
@@ -123,7 +123,7 @@ def test_signing_secrets_reach_only_the_macos_build_and_publish_drops_checkout_c
 
 
 def test_desktop_main_ipc_handlers_validate_trusted_sender():
-    main = read_text(ROOT / "desktop" / "main.js")
+    main = (ROOT / "desktop" / "main.js").read_text(encoding="utf-8")
     blocks = re.findall(r"(?ms)^ipcMain\.(?:handle|on)\(\"([^\"]+)\",(.*?)(?=^\}\);|(?<=\);\n)|\Z)", main)
     assert blocks
     for channel, body in blocks:
@@ -134,7 +134,7 @@ def test_desktop_main_ipc_handlers_validate_trusted_sender():
 
 
 def test_one_required_result_checks_skips_and_failures_without_skipping_the_workflow():
-    source = read_text(WORKFLOWS / "ci.yml")
+    source = (WORKFLOWS / "ci.yml").read_text()
     assert "paths-ignore:" not in source and "paths:" not in source.split("jobs:")[0]
     assert "cancel-in-progress:" in source and "github.event_name == 'pull_request'" in source
     assert "group: ci-${{ github.workflow }}-" in source
@@ -155,19 +155,21 @@ def test_one_required_result_checks_skips_and_failures_without_skipping_the_work
 
 
 def test_packaging_uses_validated_sources_and_smoke_tests_the_native_bundle_instead_of_repeating_pytest():
-    source = read_text(WORKFLOWS / "desktop-release.yml")
+    source = (WORKFLOWS / "desktop-release.yml").read_text()
     package = job(source, "package")
     assert "needs: checks" in package
     assert "pytest" not in package and "pyflakes" not in package
-    for command in ("bun audit", "bun run test:build-deps", "bun run bundle:cli", "bun run test:cli", "bunx electron-builder"):
+    for command in ("bun audit", "bun run test:build-deps", "bun run bundle:cli", "bunx electron-builder"):
         assert command in package
-    bundle = read_text(ROOT / "desktop" / "scripts" / "bundle-cli.js")
-    assert "FREEHAND_HOME" in bundle and '"--version"' in bundle and "freehand.exe" in bundle
-    assert "bundle-cli.sh" not in bundle
+    # One script for every platform (Windows has no sh), and the bundle is started with a home of its own.
+    assert json.loads((ROOT / "desktop" / "package.json").read_text())["scripts"]["bundle:cli"] == (
+        "node scripts/bundle-cli.js")
+    bundle = (ROOT / "desktop" / "scripts" / "bundle-cli.js").read_text()
+    assert '["--version"], { FREEHAND_HOME: home }' in bundle and "mkdtempSync" in bundle
 
 
 def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload():
-    source = read_text(WORKFLOWS / "desktop-release.yml")
+    source = (WORKFLOWS / "desktop-release.yml").read_text()
     package = job(source, "package")
     assert "--publish never" in package and "--publish always" not in source
     assert "contents: write" not in package and "GH_TOKEN" not in package
@@ -186,19 +188,19 @@ def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload()
 
 
 def test_desktop_checks_use_persisted_channel_and_rosetta_architecture():
-    source = read_text(ROOT / "desktop/main.js")
+    source = (ROOT / "desktop/main.js").read_text(encoding="utf-8")
     assert 'metadata.freehandUpdateChannel' in source
     assert 'metadata.freehandMacSigned === true' in source
     assert 'app.runningUnderARM64Translation ? "arm64" : process.arch' in source
     assert '"package-type"' in source and 'process.env.APPIMAGE' in source
-    package = json.loads(read_text(ROOT / "desktop/package.json"))
+    package = json.loads((ROOT / "desktop/package.json").read_text())
     assert package["freehandUpdateChannel"] == "preview"
     assert package["freehandMacSigned"] is False
     assert package["build"]["publish"][0]["channel"] == "latest"
 
 
 def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_formats():
-    package = json.loads(read_text(ROOT / "desktop" / "package.json"))
+    package = json.loads((ROOT / "desktop" / "package.json").read_text())
     assert package["build"]["linux"]["target"] == ["AppImage", "deb", "rpm"]
     assert package["homepage"] == "https://github.com/microsoft/FreeHand"
     assert package["build"]["linux"]["maintainer"] == "Microsoft Corporation"
@@ -206,11 +208,10 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
         "provider": "github", "owner": "microsoft", "repo": "FreeHand", "releaseType": "draft", "channel": "latest",
     }]
 
-    source = read_text(WORKFLOWS / "desktop-release.yml")
+    source = (WORKFLOWS / "desktop-release.yml").read_text()
     packaging = job(source, "package")
-    # The native Ubuntu runner is x64; the bundled CLI and Electron must have the same architecture.
-    assert "os: [macos-15, macos-15-intel, ubuntu-24.04, windows-latest]" in packaging
-    assert "defaults:\n      run:\n        shell: bash" in packaging
+    # Native x64 runners for Linux and Windows: the bundled CLI and Electron must have the same architecture.
+    assert "os: [macos-15, macos-15-intel, ubuntu-24.04, windows-2025]" in packaging
     linux_deps = re.search(
         r"(?ms)^      - name: Install Linux packaging tools\n(.*?)(?=^      - )", packaging,
     )
@@ -220,9 +221,59 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
     assert packaging.index("Install Linux packaging tools") < packaging.index("bun run bundle:cli")
     for suffix in ("AppImage", "deb", "rpm"):
         assert f"            desktop/dist/*.{suffix}\n" in packaging
-    # Windows artifacts
-    assert "            desktop/dist/*.exe\n" in packaging
     # Builders retain every configured format; only the joined job can publish.
     assert "--publish always" not in source
     assert "release-updates.js publish" in job(source, "publish")
     assert "bunx electron-builder --publish never $extra" in packaging
+
+
+def test_windows_install_and_browser_are_part_of_the_required_jobs():
+    workflow = (WORKFLOWS / 'ci.yml').read_text()
+    install = job(workflow, 'install-script')
+    assert 'windows-latest' in install and 'install.ps1' in install
+    assert 'FREEHAND_INSTALL_SPEC' not in install.split('shell: powershell')[1] and 'UV_TOOL_DIR' in install
+    browser = job(workflow, 'browser')
+    assert 'windows-latest' in browser
+    assert 'test_drive_paths' in browser and 'test_terminal_does_not_send' in browser
+    assert 'test_image_actions_copy' in browser and '--require-browser' in browser
+
+
+def test_the_windows_installer_is_published_only_after_it_was_installed_and_started():
+    package = job((WORKFLOWS / "desktop-release.yml").read_text(), "package")
+    check = package.index("./.github/scripts/windows_installer.ps1")
+    assert package.index("bunx electron-builder") < check < package.index("name: Freehand-${{ matrix.os }}")
+    assert "Freehand-Setup-" in package and "            desktop/dist/*.exe\n" in package
+    script = (ROOT / ".github/scripts/windows_installer.ps1").read_text(encoding="utf-8")
+    steps = ("Invoke-Checked $setup", "Invoke-Checked $app", "Invoke-Checked $remove", "windows-installer.yml")
+    assert [script.index(step) for step in steps] == sorted(script.index(step) for step in steps)
+    # A build from a checkout keeps a name of its own.
+    data = json.loads((ROOT / 'desktop/package.json').read_text())
+    assert '--publish never' in data['scripts']['dist']
+    assert data['build']['win']['publish'] is None
+    assert 'Beta' in data['build']['nsis']['artifactName']
+    assert 'install.ps1' not in (WORKFLOWS / 'release.yml').read_text()
+
+
+def test_cross_platform_smoke_uses_an_isolated_home():
+    manifest = json.loads((ROOT / 'desktop/package.json').read_text())
+    assert manifest['scripts']['smoke'] == 'node scripts/smoke.js'
+    main = (ROOT / 'desktop/main.js').read_text(encoding='utf-8')
+    assert 'process.env.FREEHAND_HOME = path.join(profile,' in main
+    assert 'await callService("/api/shutdown", {})' in main.split('if (SMOKE) {', 1)[1].split('if (!SMOKE)')[0]
+
+
+def test_every_install_guide_names_the_first_release_with_windows_support():
+    for suffix in ("", ".zh-CN", ".es", ".fr", ".ko", ".ja"):
+        readme = (ROOT / f"README{suffix}.md").read_text(encoding="utf-8")
+        assert "docs/windows.md" in readme and "install.ps1" in readme, suffix
+        assert "0.2.0" in readme and "0.1.6" not in readme and "Git for Windows" in readme, suffix
+        assert "uv tool install --python 3.12 freehand-ai" in readme, suffix
+
+
+def test_linux_bundle_starts_on_debian_12_before_packaging():
+    package = job((WORKFLOWS / "desktop-release.yml").read_text(), "package")
+    # The runner's system libpython may require a newer glibc than Debian 12 ships.
+    assert package.index("UV_MANAGED_PYTHON=1") < package.index("uv sync --locked")
+    assert 'debian:12@sha256:' in package
+    assert package.index("bun run bundle:cli") < package.index("/bundle/freehand --version") < package.index(
+        "bunx electron-builder")

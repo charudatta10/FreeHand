@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
+import threading
 import time
 
 from rich.console import Console
 from rich.text import Text
 
-from fakes import FakeResponses, call, running_command, say
+from fakes import FakeResponses, call, say, stand_in_editor
 from freehand import session, tui, ui
 from freehand.inputs import FileIndex
 from repl_driver import Driver, wait_until
@@ -54,7 +54,7 @@ def test_at_suggestions_leave_out_what_tools_wrote(tmp_path):
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "__pycache__").mkdir()
     (tmp_path / "__pycache__" / "calc.cpython-312.pyc").write_bytes(b"\0")
-    (tmp_path / "calc.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "calc.py").write_text("x = 1\n")
     (tmp_path / "old.pyc").write_bytes(b"\0")
     assert FileIndex(tmp_path).list() == ["calc.py"]
     (tmp_path / ".git").rename(tmp_path / "not-git")          # the walk without git leaves them out too
@@ -72,20 +72,15 @@ def test_your_own_command_shows_most_of_its_output():
 
 def test_context_says_whether_it_was_edited(tmp_path, monkeypatch):
     srv = FakeResponses([[say("Hi.")]])
-    noop = tmp_path / "noop.py"
-    noop.write_text("", encoding="utf-8")
-    edit = tmp_path / "edit.py"
-    edit.write_text('import sys\nwith open(sys.argv[1], "a", encoding="utf-8") as f:\n    f.write(" ")\n',
-                    encoding="utf-8")
     try:
         session.save_setting("api_base", srv.url)
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
         drv.turn("hello")
-        monkeypatch.setenv("VISUAL", f'"{sys.executable}" "{noop}"')    # an editor left without a change
+        monkeypatch.setenv("VISUAL", stand_in_editor(tmp_path))      # an editor left without a change
         drv.send("/context\r")
         wait_until(lambda: "The context is unchanged." in drv.out, what="the unchanged note")
         assert "Your edits are sent" not in drv.out
-        monkeypatch.setenv("VISUAL", f'"{sys.executable}" "{edit}"')    # an edit (still valid JSON)
+        monkeypatch.setenv("VISUAL", stand_in_editor(tmp_path, 'open(path, "ab").write(b" ")'))   # still valid JSON
         drv.send("/context\r")
         wait_until(lambda: "Your edits are sent" in drv.out, what="the edited note")
         drv.quit()
@@ -121,6 +116,37 @@ def test_usage_tells_this_sessions_use_and_names_the_chatgpt_page_only_with_that
         srv.close()
 
 
+def test_up_brings_cleared_text_back_before_the_next_repaint(tmp_path):
+    """The history is back in the input when it is cleared, not at the repaint after: a key can arrive before that."""
+    srv = FakeResponses([])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        prompt = drv.app.prompt
+        buffer, loop, done = prompt.buffer, prompt.app.loop, threading.Event()
+        drv.send("half a thought")
+        wait_until(lambda: buffer.text == "half a thought", what="the typing")
+
+        def up():
+            buffer.auto_up()
+            done.set()
+
+        def clear_then_up():
+            prompt.clear_input()
+            loop.call_soon(up)                                      # the next thing the loop does, as a key would be
+
+        loop.call_soon_threadsafe(clear_then_up, context=prompt.app.context)
+        assert done.wait(10)
+        assert buffer.text == "half a thought"
+        drv.send("\x1b")                                            # Ctrl-D quits only an empty input
+        time.sleep(0.3)
+        drv.send("\x1b")
+        wait_until(lambda: buffer.text == "", what="the input to clear")
+        drv.quit()
+    finally:
+        srv.close()
+
+
 def test_esc_esc_clears_the_input_and_up_brings_it_back(tmp_path):
     srv = FakeResponses([])
     try:
@@ -145,13 +171,13 @@ def test_esc_esc_clears_the_input_and_up_brings_it_back(tmp_path):
 
 
 def test_messages_a_stop_left_unsent_go_back_into_the_input_before_what_is_typed(tmp_path):
-    srv = FakeResponses([[call("bash", 1, command=running_command("pid", "started", 30, "later"))]])
+    srv = FakeResponses([[call("bash", 1, command="echo $$ > pid; sleep 30")]])
     try:
         session.save_setting("api_base", srv.url)
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
         buffer = drv.app.prompt.buffer
         drv.send("run the long job\r")
-        wait_until(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text(encoding="utf-8").strip(), what="the command")
+        wait_until(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text().strip(), what="the command")
         drv.send("and then this\r")
         wait_until(lambda: drv.app.queued == ["and then this"], what="the message to queue")
         drv.send("typed meanwhile")
@@ -170,13 +196,13 @@ def test_messages_a_stop_left_unsent_go_back_into_the_input_before_what_is_typed
 
 
 def test_up_on_an_empty_input_takes_back_a_queued_message_before_the_model_reads_it(tmp_path):
-    srv = FakeResponses([[call("bash", 1, command=running_command("pid", "started", 3, "later"))], [say("done")]])
+    srv = FakeResponses([[call("bash", 1, command="echo $$ > pid; sleep 3")], [say("done")]])
     try:
         session.save_setting("api_base", srv.url)
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
         buffer = drv.app.prompt.buffer
         drv.send("run the job\r")
-        wait_until(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text(encoding="utf-8").strip(), what="the command")
+        wait_until(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text().strip(), what="the command")
         drv.send("oops, not this\r")
         wait_until(lambda: drv.app.queued == ["oops, not this"], what="the message to queue")
         drv.send("\x1b[A")                                          # ↑ on the empty input
@@ -223,13 +249,8 @@ def test_ctrl_r_searches_what_was_sent_and_puts_the_pick_in_the_input(tmp_path):
 
 
 def test_ctrl_g_writes_the_message_in_the_editor_and_shift_enter_is_a_new_line(tmp_path, monkeypatch):
-    editor = tmp_path / "editor.py"
-    editor.write_text(
-        'import sys\nwith open(sys.argv[1], "w", encoding="utf-8", newline="\\n") as f:\n'
-        '    f.write("first line\\nwritten in the editor\\n")\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("VISUAL", f'"{sys.executable}" "{editor}"')
+    monkeypatch.setenv("VISUAL", stand_in_editor(
+        tmp_path, 'open(path, "w").write("first line\\nwritten in the editor\\n")'))
     srv = FakeResponses([])
     try:
         session.save_setting("api_base", srv.url)
@@ -264,7 +285,7 @@ def test_a_failing_command_is_said_and_a_typo_is_not_turned_into_another_command
         for broken in ("/export /no/such/dir/x.html", f"/export {tmp_path}", "/context"):
             drv.send(broken + "\r")
             wait_until(lambda: "failed," in drv.out.split(broken.split()[0])[-1], what=f"{broken} to fail")
-            wait_until(lambda: drv.app.prompt.app.is_running, what="the prompt to return")  # the session goes on
+            wait_until(lambda: drv.app.prompt.app.is_running, what="the session to go on")
         drv.send("/qiut\r")
         wait_until(lambda: "No command /qiut" in drv.out, what="the typo")
         wait_until(lambda: drv.app.prompt.buffer.text == "/qiut", what="the typo back to correct")

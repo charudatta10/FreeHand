@@ -77,7 +77,7 @@ def test_empty_or_malformed_suggestions_are_not_displayed(reply):
 
 def test_pending_on_service_restart_and_cancellation_before_request_do_not_retry(tmp_path):
     path = tmp_path / "suggestion.json"
-    path.write_text(json.dumps({"turn": "one", "status": "pending", "text": ""}), encoding="utf-8")
+    path.write_text(json.dumps({"turn": "one", "status": "pending", "text": ""}))
     manager = suggestions.Suggestions(path, lambda _: None)
     assert manager.request("one", {}, []) == {"turn": "one", "status": "cancelled", "text": ""}
     manager.cancel("two")
@@ -141,7 +141,8 @@ def test_setting_defaults_scopes_and_boolean_validation(client, tmp_path):
         assert client.request(f"/api/sessions/{sid}/config", {"key": "next_question", "value": value})[0] == 409
     first.busy = True
     assert client.request(f"/api/sessions/{sid}/config", {"key": "next_question", "value": True})[0] == 200
-    assert first.pending == {"next_question": True} and not first.state()["next_question"]
+    assert not first.pending and not first.state()["next_question"]
+    assert session.read_settings()["next_question"] is True
     first.busy = False
     first.apply_pending()
     assert first.state()["next_question"] is True and session.read_settings()["next_question"] is True
@@ -202,10 +203,10 @@ def test_enabled_setting_alone_never_starts_a_request_and_stale_events_are_suppr
     controller.invalidate_suggestion(persist=False)
     controller.publish_suggestion({"turn": turn, "status": "ready", "text": "Continue"})
     assert not any(event["type"] == "suggestion" for event in controller.buffer)
-    marker = json.loads((controller.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
+    marker = json.loads((controller.dir / ".state" / "workbench.json").read_text())
     assert marker["turn_id"] == turn
     controller.invalidate_suggestion()
-    assert "turn_id" not in json.loads((controller.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
+    assert "turn_id" not in json.loads((controller.dir / ".state" / "workbench.json").read_text())
 
 
 def test_reopened_controller_preserves_completed_turn_and_cached_prediction(client, tmp_path):

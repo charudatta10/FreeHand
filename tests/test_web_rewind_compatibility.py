@@ -35,6 +35,8 @@ def open_rewind(page, n):
     page.eval(f"(() => {{ const b = document.querySelectorAll('.you .back')[{n}]; "
               "b.dataset.compatRewind = 'selected'; b.scrollIntoView({block: 'center'}); b.focus(); })()")
     click(page, '[data-compat-rewind=selected]')
+    page.wait_for("dialog.open && Boolean(dialog.querySelector('[name=revert-files]'))")
+    click(page, '[name=revert-files]')
     page.wait_for("Boolean(dialog.querySelector('.rewind-confirm:not(:disabled)'))")
 
 
@@ -42,12 +44,12 @@ def open_rewind(page, n):
 def test_old_service_previews_the_selected_checkpoint_and_rewinds_real_files(project, chrome_page, selected):
     c = conversation(project)
     first = message(c, 'First message')
-    (c.cwd / 'first.txt').write_text('first\n', encoding="utf-8")
+    (c.cwd / 'first.txt').write_text('first\n')
     finish(c, first)
     second = message(c, 'Second message')
-    (c.cwd / 'second.txt').write_text('second\n', encoding="utf-8")
+    (c.cwd / 'second.txt').write_text('second\n')
     finish(c, second)
-    (c.cwd / 'personal.txt').write_text('not owned by the conversation\n', encoding="utf-8")
+    (c.cwd / 'personal.txt').write_text('not owned by the conversation\n')
     start(chrome_page, project, c.dir.name)
     old_service(chrome_page)
     open_rewind(chrome_page, selected)
@@ -60,7 +62,7 @@ def test_old_service_previews_the_selected_checkpoint_and_rewinds_real_files(pro
     chrome_page.wait_for("!dialog.open && input.value.includes('message')")
     assert not (c.cwd / 'second.txt').exists()
     assert (c.cwd / 'first.txt').exists() == (selected == 1)
-    assert (c.cwd / 'personal.txt').read_text(encoding="utf-8") == 'not owned by the conversation\n'
+    assert (c.cwd / 'personal.txt').read_text() == 'not owned by the conversation\n'
     assert c.agent.meta['model_calls'] == 0 and not chrome_page.exceptions
 
 
@@ -69,7 +71,7 @@ def test_old_service_does_not_substitute_the_latest_checkpoint_for_an_unrecorded
     first = message(c, 'First, no file changes')
     finish(c, first, journal=False)
     second = message(c, 'Second, changed files')
-    (c.cwd / 'second.txt').write_text('second\n', encoding="utf-8")
+    (c.cwd / 'second.txt').write_text('second\n')
     finish(c, second)
     start(chrome_page, project, c.dir.name)
     old_service(chrome_page)

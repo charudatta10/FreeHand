@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-fcntl = pytest.importorskip("fcntl")           # a pseudo-terminal needs macOS or Linux
+# A real PTY is POSIX; the tests that drive one are skipped on Windows, where the pseudo console has tests of its own.
+fcntl = pytest.importorskip("fcntl")
 termios = pytest.importorskip("termios")
 
 

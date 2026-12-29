@@ -48,8 +48,8 @@ When changing `desktop/`, run `bun audit --audit-level=moderate`, `bun run test:
 - Do not add a feature that decides something for the model: no plan mode, todo tool, sub-agent tool, automatic
   compaction or approval prompt.
 - A change in behaviour comes with a test. Never call a real model API from a test.
-- The version lives in four places that must match: `__version__` in `src/freehand/__init__.py`, `VERSION` in
-  `src/freehand/runtime/agent.py`, `version` in `desktop/package.json`, and `desktop/bun.lock`.
+- The version lives in three places that must match: `__version__` in `src/freehand/__init__.py`, `VERSION` in
+  `src/freehand/runtime/agent.py`, and `version` in `desktop/package.json`.
 - Do not edit `CHANGELOG.md` in ordinary pull requests; maintainers update it at release time to avoid merge conflicts.
 - Lines are at most 120 characters. Comments say why, not what.
 - Never write credentials, tokens or the contents of `~/.freehand/auth.json` to a log, transcript or test fixture.

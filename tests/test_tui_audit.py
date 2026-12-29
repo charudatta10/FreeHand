@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler
 
@@ -11,7 +10,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.selection import SelectionState
 
-from fakes import say, send_json, send_sse, stream_events
+from fakes import say, send_json, send_sse, stand_in_editor, stream_events
 from freehand import session, tui
 from repl_driver import Driver, wait_until
 from test_runtime import serve
@@ -56,10 +55,7 @@ def test_typing_inside_a_collapsed_paste_preserves_the_original_and_the_new_text
 
 
 def test_editor_receives_the_pasted_body_to_edit_not_its_placeholder(tmp_path, monkeypatch):
-    editor = tmp_path / "append_edited.py"
-    editor.write_text('import sys\nwith open(sys.argv[1], "a", encoding="utf-8") as f:\n    f.write("EDITED")\n',
-                      encoding="utf-8")
-    monkeypatch.setenv("VISUAL", f'"{sys.executable}" "{editor}"')
+    monkeypatch.setenv("VISUAL", stand_in_editor(tmp_path, 'open(path, "ab").write(b"EDITED")'))
     srv, drv = started(tmp_path, [[say("received")]])
     try:
         body = "\n".join(f"line {i}" for i in range(30))

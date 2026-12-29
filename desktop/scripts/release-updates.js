@@ -21,28 +21,29 @@ async function hashFile(file, algorithm, encoding) {
   return hash.digest(encoding);
 }
 
-function assets(version) {
+function assets(version, channel) {
   const mac = [`Freehand-${version}-mac.zip`, `Freehand-${version}-arm64-mac.zip`,
     `Freehand-${version}.dmg`, `Freehand-${version}-arm64.dmg`];
   const linux = [`Freehand-${version}.AppImage`, `freehand-desktop_${version}_amd64.deb`,
     `freehand-desktop-${version}.x86_64.rpm`];
-  const windows = [`Freehand-Setup-${version}.exe`, `Freehand-${version}-win.zip`];
+  // Unsigned for now, so never part of a stable release.
+  const windows = channel === "preview" ? [`Freehand-Setup-${version}.exe`] : [];
   return { mac, linux, windows };
 }
 
 async function merge(input, output, { version, channel, macSigned }) {
   settings(version, channel, macSigned);
   if (fs.existsSync(output)) throw new Error("Output directory must not already exist");
-  const { mac, linux, windows } = assets(version);
+  const { mac, linux, windows } = assets(version, channel);
   const sources = [
-    ["Freehand-macos-15-intel", "latest-mac.yml", [mac[0], mac[2]], []],
-    ["Freehand-macos-15", "latest-mac.yml", [mac[1], mac[3]], []],
-    ["Freehand-ubuntu-24.04", "latest-linux.yml", linux, []],
-    // The Windows manifest lists the NSIS installer only; the portable zip ships beside it.
-    ["Freehand-windows-latest", "latest.yml", [windows[0]], [windows[1]]],
+    ["Freehand-macos-15-intel", "latest-mac.yml", [mac[0], mac[2]]],
+    ["Freehand-macos-15", "latest-mac.yml", [mac[1], mac[3]]],
+    ["Freehand-ubuntu-24.04", "latest-linux.yml", linux],
+    // Written only after the installer passed its check. It is not published: Windows updates are manual.
+    ...(windows.length ? [["Freehand-windows-2025", "windows-installer.yml", windows]] : []),
   ];
   const entries = new Map(), copies = new Map(), metadata = new Map();
-  for (const [directory, manifest, expected, extra] of sources) {
+  for (const [directory, manifest, expected] of sources) {
     const root = path.join(input, directory);
     const info = yaml.load(fs.readFileSync(path.join(root, manifest), "utf8"));
     if (info.version !== version || !Array.isArray(info.files) || info.files.length !== expected.length) {
@@ -62,16 +63,6 @@ async function merge(input, output, { version, channel, macSigned }) {
         if (!fs.lstatSync(blockmap).isFile() || !fs.statSync(blockmap).size) throw new Error("Missing blockmap");
         copies.set(`${file.url}.blockmap`, blockmap);
       }
-      if (manifest === "latest.yml" && file.url.endsWith(".exe")) {
-        const blockmap = `${source}.blockmap`;
-        if (!fs.lstatSync(blockmap).isFile() || !fs.statSync(blockmap).size) throw new Error("Missing blockmap");
-        copies.set(`${file.url}.blockmap`, blockmap);
-      }
-    }
-    for (const name of extra) {
-      const source = path.join(root, name);
-      if (!fs.existsSync(source) || !fs.lstatSync(source).isFile()) throw new Error(`Missing asset: ${name}`);
-      copies.set(name, source);
     }
     if (metadata.has(manifest)) {
       const previous = metadata.get(manifest);
@@ -82,8 +73,7 @@ async function merge(input, output, { version, channel, macSigned }) {
   }
   fs.mkdirSync(output, { recursive: true });
   for (const [name, source] of copies) fs.copyFileSync(source, path.join(output, name));
-  const manifestGroups = [["latest-mac.yml", mac], ["latest-linux.yml", linux], ["latest.yml", [windows[0]]]];
-  for (const [manifest, names] of manifestGroups) {
+  for (const [manifest, names] of [["latest-mac.yml", mac], ["latest-linux.yml", linux]]) {
     const original = metadata.get(manifest);
     const info = { version, files: names.map((name) => entries.get(name)), path: names[0],
       sha512: entries.get(names[0]).sha512, freehandUpdateChannel: channel,
@@ -120,16 +110,13 @@ function publish(directory, { version, channel, macSigned, commit }, run = execF
     }
     if (object.type !== "commit" || object.sha !== commit) throw new Error("Existing tag points to another commit");
   }
-  const { mac, linux, windows } = assets(version);
-  const expected = [...mac, ...linux, ...windows,
-    ...mac.map((name) => `${name}.blockmap`),
-    `${windows[0]}.blockmap`,
-    "latest-mac.yml", "latest-linux.yml", "latest.yml",
-    "SHA256SUMS-desktop.txt"].sort();
+  const { mac, linux, windows } = assets(version, channel);
+  const expected = [...mac, ...linux, ...windows, ...mac.map((name) => `${name}.blockmap`),
+    "latest-mac.yml", "latest-linux.yml", "SHA256SUMS-desktop.txt"].sort();
   if (JSON.stringify(fs.readdirSync(directory).sort()) !== JSON.stringify(expected)) {
     throw new Error("Release directory must contain exactly the merged desktop assets");
   }
-  for (const manifest of ["latest-mac.yml", "latest-linux.yml", "latest.yml"]) {
+  for (const manifest of ["latest-mac.yml", "latest-linux.yml"]) {
     const info = yaml.load(fs.readFileSync(path.join(directory, manifest), "utf8"));
     if (info.version !== version || info.freehandUpdateChannel !== channel
       || (manifest === "latest-mac.yml" && info.freehandMacSigned !== macSigned)) {
@@ -141,6 +128,7 @@ function publish(directory, { version, channel, macSigned, commit }, run = execF
   if (!macSigned) {
     notes.push("macOS previews are ad-hoc signed, not notarized. Install manually; no in-place Mac updates.");
   }
+  if (windows.length) notes.push("The Windows installer is unsigned. Windows policy may block updates.");
   notes.push("Users of 0.1.0/0.1.1 must install a release containing the new updater manually once.");
   gh(["release", "create", tag, ...files, "--repo", REPO, "--draft", "--target", commit,
     "--title", `Freehand ${version}`, "--notes",

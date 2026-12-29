@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from fake_providers import FakeChat
-from fakes import load_runtime, make_session, meta, script_command, transcript
+from fakes import load_runtime, make_session, meta, transcript
 from freehand.runtime import providers
 
 
@@ -44,16 +44,15 @@ def body(items, **config):
     return providers.Chat().body(agent)["messages"][1:]
 
 
-def edit_command(additions, directory):
-    source = "\n".join([
-        "import json, os", "from pathlib import Path",
-        "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'", "t = json.loads(p.read_text(encoding='utf-8'))",
-        f"t['items'].extend(json.loads({json.dumps(additions)!r}))", "p.write_text(json.dumps(t), encoding='utf-8')"])
-    return script_command(directory, source)
+def edit_command(additions):
+    return "\n".join([
+        "python3 - <<'PY'", "import json, os", "from pathlib import Path",
+        "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'", "t = json.loads(p.read_text())",
+        f"t['items'].extend(json.loads({json.dumps(additions)!r}))", "p.write_text(json.dumps(t))", "PY"])
 
 
 def journal(h):
-    return [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+    return [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text().splitlines()]
 
 
 @pytest.mark.parametrize("block", FORMS)
@@ -152,7 +151,7 @@ def test_strict_gateway_accepts_images_and_continue_after_restart(tmp_path, bloc
                 return "error", 422, {"error": {"message": MISSING_URL}}
         return {"content": "accepted"}
 
-    edit = {"tool_calls": [("bash", {"command": edit_command(additions, tmp_path)})]}
+    edit = {"tool_calls": [("bash", {"command": edit_command(additions)})]}
     srv = FakeChat(([edit] if edited else []) + [strict] * 5)
     try:
         h = make_session(tmp_path, srv.url, provider="openai-chat", model="deepseek-v4-pro", auth="none", max_turns=5)
@@ -208,7 +207,7 @@ def test_rejected_image_data_is_removed_even_when_transcript_uses_another_shape(
 @pytest.mark.parametrize("resumed", [False, True])
 def test_422_content_schema_rejection_reverts_only_a_pending_edit(tmp_path, rejection, resumed):
     additions = messages({"type": "unsupported_attachment"})
-    edit = {"tool_calls": [("bash", {"command": edit_command(additions, tmp_path)})]}
+    edit = {"tool_calls": [("bash", {"command": edit_command(additions)})]}
     error = ("error", 422, {"error": {"message": rejection}})
     srv = FakeChat([edit, error, {"content": "recovered"}])
     try:
@@ -219,8 +218,8 @@ def test_422_content_schema_rejection_reverts_only_a_pending_edit(tmp_path, reje
         if resumed:
             assert agent.run() == 0
             assert meta(h)["transcript_edit_pending"]
-            config = json.loads((h / "config.json").read_text(encoding="utf-8"))
-            (h / "config.json").write_text(json.dumps({**config, "max_turns": 5}), encoding="utf-8")
+            config = json.loads((h / "config.json").read_text())
+            (h / "config.json").write_text(json.dumps({**config, "max_turns": 5}))
             agent = mod.Agent(h)
         assert agent.run() == 0
     finally:
@@ -234,7 +233,7 @@ def test_422_content_schema_rejection_reverts_only_a_pending_edit(tmp_path, reje
 
 def test_422_missing_tool_call_id_restores_last_accepted_transcript(tmp_path):
     additions = [{"role": "tool", "content": "result without an id"}]
-    edit = {"tool_calls": [("bash", {"command": edit_command(additions, tmp_path)})]}
+    edit = {"tool_calls": [("bash", {"command": edit_command(additions)})]}
     rejection = ("Failed to deserialize the JSON body into the target type: messages[121]: "
                  "missing field `tool_call_id` at line 1 column 153954")
     error = ("error", 422, {"error": {"message": rejection}})
@@ -261,7 +260,7 @@ def test_422_missing_tool_call_id_restores_last_accepted_transcript(tmp_path):
 ])
 def test_422_recovery_is_bounded_and_unrelated_errors_do_not_revert(tmp_path, message, reverted):
     additions = messages(NATIVE)
-    edit = {"tool_calls": [("bash", {"command": edit_command(additions, tmp_path)})]}
+    edit = {"tool_calls": [("bash", {"command": edit_command(additions)})]}
     error = ("error", 422, {"error": {"message": message}})
     srv = FakeChat([edit, error, error, error])
     try:
@@ -297,4 +296,4 @@ def test_a_schema_error_naming_image_url_is_not_an_image_rejection(tmp_path):
 
 def test_runtime_changes_stay_python39_compatible():
     for name in ("providers.py", "agent.py"):
-        ast.parse(Path(providers.__file__).with_name(name).read_text(encoding="utf-8"), feature_version=(3, 9))
+        ast.parse(Path(providers.__file__).with_name(name).read_text(), feature_version=(3, 9))

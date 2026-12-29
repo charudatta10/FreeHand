@@ -76,50 +76,32 @@ async function check() {
   assert.equal(await upstream.text(), "data: hi\n");
 
   const main = fs.readFileSync(path.join(__dirname, "..", "desktop", "main.js"), "utf8");
-  const cliModule = require("../desktop/cli");
-  // the app asks the module for a CLI and passes on what it knows about the machine
-  const asked = [];
-  const context = vm.createContext({ __dirname: "/repo/desktop", path, os, app: { isPackaged: false },
+  const accessible = new Set(["/repo/.venv/bin/freehand", "/resources/freehand/freehand", "/installed/freehand"]);
+  const context = vm.createContext({ __dirname: "/repo/desktop", path: path.posix, os, app: { isPackaged: false },
     process: { env: { PATH: "/installed" }, platform: "darwin", resourcesPath: "/resources" },
+    fs: { constants: { X_OK: 1 }, accessSync(file) { if (!accessible.has(file)) throw new Error("missing"); } },
     readState: () => ({}),
-    developmentBin: cliModule.developmentBin,
-    discoverCli(options) { asked.push(options); return "/found/freehand"; },
   });
   vm.runInContext(main.slice(main.indexOf("function findFreehand()"), main.indexOf("const statePath =")), context);
-  assert.equal(vm.runInContext("findFreehand()", context), "/found/freehand");
-  assert.equal(asked.length, 1);
-  assert.equal(asked[0].platform, "darwin");
-  assert.equal(asked[0].resourcesPath, "/resources");
-  assert.equal(asked[0].env.FREEHAND_BIN, undefined);
-  assert.equal(asked[0].developmentBin, cliModule.developmentBin(path.join("/repo/desktop", ".."), "darwin"));
+  const cli = () => vm.runInContext("findFreehand()", context);
+  assert.equal(cli(), "/repo/.venv/bin/freehand");
   context.process.env.FREEHAND_BIN = "/explicit/freehand";
-  vm.runInContext("findFreehand()", context);
-  assert.equal(asked[1].env.FREEHAND_BIN, "/explicit/freehand");
+  assert.equal(cli(), "/explicit/freehand");
+  delete context.process.env.FREEHAND_BIN;
   context.app.isPackaged = true;
-  vm.runInContext("findFreehand()", context);
-  assert.equal(asked[2].developmentBin, null, "a packaged app has no development CLI");
-
-  // the module itself: the first candidate that answers --version wins
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-cli-"));
-  const development = cliModule.developmentBin(path.join(home, "repo"), "darwin");
-  fs.mkdirSync(path.dirname(development), { recursive: true });
-  fs.writeFileSync(development, "");
-  const bundled = cliModule.bundledPath("/resources", "darwin");
-  const installed = path.join("/installed", "freehand");
-  const working = new Set([development, bundled, installed, "/explicit/freehand"]);
-  const run = (file) => ({ status: working.has(file) ? 0 : 1 });
-  const found = (options) => cliModule.discoverCli({ ...options, testRun: run });
-  assert.equal(found({ platform: "darwin", resourcesPath: "/resources", state: {}, env: {},
-    developmentBin: development }), development, "the development CLI comes first");
-  assert.equal(found({ platform: "darwin", resourcesPath: "/resources", state: {}, env: { FREEHAND_BIN: "/explicit/freehand" },
-    developmentBin: development }), "/explicit/freehand", "FREEHAND_BIN names the command outright");
-  assert.equal(found({ platform: "darwin", resourcesPath: "/resources", state: {}, env: {},
-    developmentBin: null }), bundled, "a packaged app finds the bundled CLI");
-  working.delete(development);
-  working.delete(bundled);
-  assert.equal(found({ platform: "darwin", resourcesPath: "/resources", state: {}, env: { PATH: "/installed" },
-    developmentBin: null }), installed, "a CLI on the PATH is used last");
-  fs.rmSync(home, { recursive: true, force: true });
+  assert.equal(cli(), "/resources/freehand/freehand");
+  context.app.isPackaged = false;
+  accessible.delete("/repo/.venv/bin/freehand");
+  accessible.delete("/resources/freehand/freehand");
+  assert.equal(cli(), "/installed/freehand");
+  // On Windows the bundled and the installed CLI are freehand.exe: a file without the suffix is not looked for.
+  context.process.platform = "win32";
+  context.app.isPackaged = true;
+  assert.equal(cli(), null);
+  accessible.add("/resources/freehand/freehand.exe");
+  assert.equal(cli(), "/resources/freehand/freehand.exe");
+  context.process.platform = "darwin";
+  context.app.isPackaged = false;
 
   let setShortcuts, remembered;
   const shortcuts = vm.createContext({ trusted: () => true, buildMenu() {},

@@ -58,7 +58,7 @@ def load_preview(client, chrome_page):
     sid = client.request('/api/sessions', {})[1]['id']
     cwd = client.hub.cwd
     (cwd / 'report.pdf').write_bytes(sample_pdf())
-    (cwd / 'notes.md').write_text('# Preview notes\n\n' + 'A little room for the work.\n\n' * 100, encoding="utf-8")
+    (cwd / 'notes.md').write_text('# Preview notes\n\n' + 'A little room for the work.\n\n' * 100)
     (cwd / 'budget.xlsx').write_bytes(b'Not read as text or opened automatically')
     (cwd / 'figure.png').write_bytes(base64.b64decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='))
@@ -125,7 +125,7 @@ def test_tabs_keep_pdf_mounted_scroll_refresh_and_keyboard(preview, launches):
     assert page.eval('pdfFrame.isConnected && pdfFrame.contentWindow === pdfWindow && !activeFile.panel.hidden')
     page.eval("document.querySelectorAll('.tab-name')[1].click()")
     assert page.eval('activeFile.panel.scrollTop') == 320
-    (cwd / 'notes.md').write_text('# Updated notes\n\n' + 'Changed on disk.\n\n' * 100, encoding="utf-8")
+    (cwd / 'notes.md').write_text('# Updated notes\n\n' + 'Changed on disk.\n\n' * 100)
     page.eval("document.querySelector('.preview-toolbar [aria-label=Refresh]').click()")
     page.wait_for("document.querySelector('.file-preview:not([hidden]) h1')?.textContent === 'Updated notes'")
     assert page.eval('activeFile.panel.scrollTop') == 320
@@ -155,6 +155,28 @@ def test_unsupported_document_stays_inline_and_file_browser_has_context_menu(pre
     wait_until(lambda: len(launches) == 1, what='file tree Finder action')
     assert launches[-1][0] == ['/usr/bin/open', '-R', str(cwd / 'report.pdf')]
     assert not page.exceptions
+
+
+def test_linked_reply_images_activate_the_link_instead_of_the_picture_viewer(preview):
+    page, _, _ = preview
+    # The same image can be on screen before the rest of its enclosing link arrives.
+    page.wait_for("Boolean(log.querySelector('img.md-img')?.naturalWidth)")
+    page.eval("window.figure = log.querySelector('img.md-img'); renderMarkdown(log.querySelector('.say'), "
+              "'[![Figure](figure.png)](https://docs.example) [![Notes](figure.png)](notes.md)')")
+    assert page.eval("log.querySelector('a.web-link img.md-img') === figure")
+    assert page.eval("Boolean(log.querySelector('.file-open img.md-img'))")
+    page.wait_for("[...log.querySelectorAll('img.md-img')].every(img => img.naturalWidth)")
+    assert page.eval("[...log.querySelectorAll('img.md-img')].every(img => img.tabIndex < 0 && !img.role)")
+    # Observe the default action after delegation, then cancel it so the test never opens a site.
+    page.eval("""document.addEventListener('click', event => {
+      window.followsLink = !event.defaultPrevented;
+      event.preventDefault();
+    }, {once: true})""")
+    click(page, '#log a.web-link img.md-img')
+    assert page.eval("window.followsLink && !dialog.open")
+    click(page, '#log .file-open img.md-img')
+    page.wait_for("activeFile?.data?.name === 'notes.md'")
+    assert not page.eval("dialog.open") and not page.exceptions
 
 
 @pytest.mark.parametrize('with_document', [False, True])

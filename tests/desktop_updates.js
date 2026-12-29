@@ -1,13 +1,13 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { EventEmitter } = require("node:events");
-const { createUpdates, publishedReleases, latestRelease, installerURL, prepareMacInstall, installerNames }
+const { createUpdates, publishedReleases, latestRelease, installerURL, prepareMacInstall }
   = require("../desktop/updates");
 const base = "https://github.com/microsoft/FreeHand/releases";
 function release(version = "0.2.0", changes = {}) {
   const names = [`Freehand-${version}-arm64.dmg`, `Freehand-${version}.dmg`, `Freehand-${version}.AppImage`,
     `freehand-desktop_${version}_amd64.deb`, `freehand-desktop-${version}.x86_64.rpm`,
-    `Freehand-Setup-${version}.exe`, `Freehand-${version}-win.zip`];
+    `Freehand-Setup-${version}.exe`];
   return { tag_name: `v${version}`, draft: false, prerelease: true,
     assets: names.map((name) => ({ name, browser_download_url: `${base}/download/v${version}/${name}` })), ...changes };
 }
@@ -20,24 +20,9 @@ function fixture(options = {}) {
   engine.setFeedURL = (feed) => calls.push(["feed", feed]);
   engine.checkForUpdates = async () => {
     calls.push(["check"]);
-    const platform = options.platform || "darwin";
-    const arch = options.arch || "arm64";
-    const packageType = options.packageType || "deb";
-    let files = [];
-    if (platform === "darwin") {
-      if (arch === "arm64") files.push("Freehand-0.2.0-arm64-mac.zip");
-      else files.push("Freehand-0.2.0-mac.zip");
-    } else if (platform === "linux") {
-      if (packageType === "deb") files.push("freehand-desktop_0.2.0_amd64.deb");
-      else if (packageType === "rpm") files.push("freehand-desktop-0.2.0.x86_64.rpm");
-      else files.push("Freehand-0.2.0.AppImage");
-    } else if (platform === "win32") {
-      // The Windows manifest lists the NSIS installer only.
-      if (packageType === "zip") files.push("Freehand-0.2.0-win.zip");
-      else files.push("Freehand-Setup-0.2.0.exe");
-    }
     return { updateInfo: { version: "0.2.0", freehandMacSigned: true,
-      files: files.map((url) => ({ url, sha512: "fixture-hash" })) } };
+      files: ["Freehand-0.2.0-arm64-mac.zip", "Freehand-0.2.0-mac.zip", "Freehand-0.2.0.AppImage",
+        "freehand-desktop_0.2.0_amd64.deb"].map((url) => ({ url, sha512: "fixture-hash" })) } };
   };
   engine.downloadUpdate = async () => { calls.push(["download"]); };
   engine.quitAndInstall = (...args) => { calls.push(["quit", ...args]); };
@@ -271,6 +256,25 @@ test("an incomplete feed never silently falls back from Apple Silicon to Intel",
 });
 
 
+test("Windows offers only a matching official x64 installer and never installs in place", async () => {
+  const f = fixture({ platform: "win32", arch: "x64" });
+  f.answers.push(0);
+  await f.check();
+  assert.equal(f.calls.find(([name]) => name === "open")[1], `${base}/download/v0.2.0/Freehand-Setup-0.2.0.exe`);
+  assert.equal(f.count("updater"), 0);
+  assert.equal(f.count("/api/shutdown"), 0);
+  assert.equal(installerURL(release(), "win32", "arm64"), null);
+});
+
+test("Windows checks without offering another platform or a non-official URL", async () => {
+  const version = release();
+  version.assets.at(-1).browser_download_url = "https://example.invalid/Freehand-Setup-0.2.0.exe";
+  const f = fixture({ platform: "win32", arch: "x64", releases: async () => [version] });
+  const result = await f.check();
+  assert.match(result.message, /source/);
+  assert.deepEqual(f.calls, []);
+});
+
 test("RPM updates offer a manual RPM download, never native installation or another package format", async () => {
   for (const missing of [false, true]) {
     const published = release();
@@ -285,39 +289,141 @@ test("RPM updates offer a manual RPM download, never native installation or anot
   }
 });
 
-test("Windows installerNames returns NSIS exe first, then zip", () => {
-  const names = installerNames("0.2.0", "win32", "x64", "nsis");
-  assert.deepStrictEqual(names, ["Freehand-Setup-0.2.0.exe", "Freehand-0.2.0-win.zip"]);
-  const namesZip = installerNames("0.2.0", "win32", "x64", "zip");
-  assert.deepStrictEqual(namesZip, ["Freehand-0.2.0-win.zip"]);
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const { createHash } = require('node:crypto');
+const content = Buffer.from('offline installer');
+const digest = `sha256:${createHash('sha256').update(content).digest('hex')}`;
+async function background(t, platform, packageType, changes = {}) {
+  const { createBackground } = require('../desktop/background-updates');
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'updates '));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const calls = [], target = release();
+  for (const asset of target.assets) Object.assign(asset, { size: content.length, digest });
+  const options = { directory, platform, packageType, arch: 'x64', currentVersion: '0.1.0', channel: 'preview',
+    enabled: () => true, releases: async () => [target],
+    download: async (url, file) => { calls.push('download'); await fs.writeFile(file, content); },
+    showMac: async () => { calls.push('mac'); return true; }, reveal: () => calls.push('reveal'),
+    saveDrafts: async () => { calls.push('save'); },
+    callService: async (route) => { calls.push(route); return { busy: false }; },
+    launch: (file, args, options) => {
+      calls.push(path.basename(file));
+      assert.equal(file, path.join(directory, 'Freehand-Setup.exe'));
+      assert.deepEqual(args, ['/S', '--updated']);
+      assert.deepEqual(options, { detached: true, stdio: 'ignore' });
+      const setup = new EventEmitter();
+      setup.unref = () => calls.push('detached');
+      queueMicrotask(() => setup.emit('spawn'));
+      return setup;
+    },
+    install: async (file) => { calls.push(path.basename(file)); }, ...changes };
+  return { ...createBackground(options), calls, target, directory };
+}
+for (const [platform, type, file] of [['win32', '', 'Freehand-Setup.exe'],
+  ['linux', 'AppImage', 'Freehand-0.2.0.AppImage'], ['linux', 'deb', 'freehand-desktop_0.2.0_amd64.deb'],
+  ['linux', 'rpm', 'freehand-desktop-0.2.0.x86_64.rpm']]) {
+  test(`${platform} ${type} only installs the verified package on idle exit`, async (t) => {
+    const b = await background(t, platform, type);
+    await Promise.all([b.check(), b.check()]);
+    assert.deepEqual(b.calls, ['download']);
+    assert.ok(b.ready());
+    await b.apply();
+    const expected = ['download', '/api/ping', 'save', '/api/ping', '/api/shutdown', file];
+    if (platform === 'win32') expected.push('detached');
+    assert.deepEqual(b.calls, expected);
+    assert.equal(b.ready(), false);
+  });
+}
+
+test('Windows full quit installs a verified update without contacting the stopped service', async (t) => {
+  const b = await background(t, 'win32', '');
+  await b.check();
+  await b.apply({ serviceStopped: true });
+  assert.deepEqual(b.calls, ['download', 'Freehand-Setup.exe', 'detached']);
 });
 
-test("Windows NSIS builds use native NSIS updater; zip builds offer manual download", async () => {
-  for (const packageType of ["nsis", "zip"]) {
-    const f = fixture({ platform: "win32", arch: "x64", packageType, channel: "stable",
-      releases: async () => [release("0.2.0", { prerelease: false })] });
-    f.answers.push(0, 0);
-    await f.check();
-    if (packageType === "nsis") {
-      assert.equal(f.count("quit"), 1);
-      assert.equal(f.engine.allowPrerelease, false);
-    } else {
-      assert.equal(f.count("updater"), 0);
-      assert.equal(f.calls.find(([name]) => name === "open")[1],
-        `${base}/download/v0.2.0/Freehand-0.2.0-win.zip`);
-    }
+test('Windows rechecks its fixed local installer after service shutdown', async (t) => {
+  let stopped = false;
+  const b = await background(t, 'win32', '', {
+    callService: async (route) => {
+      if (route === '/api/shutdown') {
+        await fs.writeFile(path.join(b.directory, 'Freehand-Setup.exe'), 'changed');
+        stopped = true;
+      }
+      return { busy: false };
+    },
+  });
+  await b.check();
+  await b.apply();
+  assert.ok(stopped);
+  assert.deepEqual(b.calls, ['download', 'save']);
+});
+
+test('Mac downloads for the exact architecture, reveals it and never runs it', async (t) => {
+  const b = await background(t, 'darwin', '', { arch: 'arm64' });
+  await b.check();
+  assert.ok((await fs.readdir(b.directory)).includes('Freehand-0.2.0-arm64.dmg'));
+  await b.apply();
+  assert.deepEqual(b.calls, ['download', 'mac', 'reveal']);
+});
+
+test('invalid, mismatched or changed assets are never installed', async (t) => {
+  for (const change of ['url', 'missing', 'hash', 'size', 'after']) {
+    const b = await background(t, 'win32', '');
+    const asset = b.target.assets.at(-1);
+    if (change === 'url') asset.browser_download_url = 'https://example.invalid';
+    if (change === 'missing') delete asset.digest;
+    if (change === 'hash') asset.digest = 'sha256:' + '0'.repeat(64);
+    if (change === 'size') asset.size++;
+    await b.check();
+    if (change === 'after') await fs.writeFile(path.join(b.directory, 'Freehand-Setup.exe'), 'tampered');
+    await b.apply();
+    assert.ok(!b.calls.includes('/api/shutdown') && !b.calls.some((call) => call.endsWith('.exe')));
   }
 });
 
-test("Windows manual links select the exact installer", () => {
-  const r = release();
-  assert.ok(installerURL(r, "win32", "x64", "exe").endsWith("Freehand-Setup-0.2.0.exe"));
-  assert.ok(installerURL(r, "win32", "x64", "zip").endsWith("Freehand-0.2.0-win.zip"));
+test('disabled updates, busy services, draft errors and shutdown refusal never launch an installer', async (t) => {
+  for (const failure of ['off', 'late', 'busy', 'unknown', 'race', 'save', 'shutdown']) {
+    let enabled = failure !== 'off', pings = 0;
+    const b = await background(t, 'win32', '', { enabled: () => enabled,
+      saveDrafts: async () => { if (failure === 'save') throw new Error('disk full'); },
+      callService: async (route) => {
+        if (route === '/api/shutdown') {
+          assert.equal(failure, 'shutdown'); throw new Error('refused');
+        }
+        return failure === 'unknown' ? {} : { busy: failure === 'busy' || (failure === 'race' && ++pings > 1) };
+      } });
+    await b.check();
+    if (failure === 'late') enabled = false;
+    await b.apply();
+    assert.deepEqual(b.calls, failure === 'off' ? [] : ['download']);
+  }
 });
 
-test("Windows unsupported architecture offers release page", async () => {
-  const f = fixture({ platform: "win32", arch: "arm64" }); f.answers.push(0);
-  await f.check();
-  assert.equal(f.calls.find(([name]) => name === "open")[1], `${base}/tag/v0.2.0`);
-  assert.equal(f.count("updater"), 0);
+test('Mac Later reuses a verified disk image and refuses a changed one', async (t) => {
+  const b = await background(t, 'darwin', '', { showMac: async () => false });
+  await b.check();
+  await b.check();
+  assert.equal(await b.showDownloaded(), true);
+  await fs.writeFile(path.join(b.directory, 'Freehand-0.2.0.dmg'), 'changed');
+  assert.equal(await b.showDownloaded(), false);
+  assert.deepEqual(b.calls, ['download', 'reveal']);
 });
+
+test('AppImage preserves its path and keeps the old executable on verification failure',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const { installPackage } = require('../desktop/background-updates');
+    const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'image '));
+    t.after(() => fs.rm(folder, { recursive: true, force: true }));
+    const current = path.join(folder, 'Custom.AppImage'), cache = path.join(folder, 'installer');
+    const asset = { digest, size: content.length };
+    await fs.writeFile(current, 'previous');
+    await fs.writeFile(cache, 'broken');
+    await assert.rejects(installPackage(cache, 'AppImage', asset, current), /verification/);
+    assert.equal(await fs.readFile(current, 'utf8'), 'previous');
+    await fs.writeFile(cache, content);
+    await installPackage(cache, 'AppImage', asset, current);
+    assert.deepEqual(await fs.readFile(current), content);
+    assert.ok((await fs.stat(current)).mode & 0o100);
+  });

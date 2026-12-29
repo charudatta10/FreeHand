@@ -58,7 +58,7 @@ def test_without_a_catalog_a_brand_named_in_the_model_name_is_used():
 
 
 def test_the_bundled_icons_are_served_to_the_page_without_the_network(tmp_path, monkeypatch):
-    source = Path(modelicons.__file__).read_text(encoding="utf-8")
+    source = Path(modelicons.__file__).read_text()
     assert not re.search(r"urllib|http\.client|socket|https?://", source)      # nothing here can reach a server
     monkeypatch.setattr(modelicons, "_index", None)
     c = Client(tmp_path)
@@ -90,4 +90,38 @@ def test_every_icon_the_index_can_name_is_bundled_and_draws_nothing_but_shapes()
     for slug, body in data["svg"].items():
         assert body.startswith("<svg") and not re.search(r"<script|\son[a-z]+=|javascript:|<foreignObject", body,
                                                          re.I), slug
-    assert "MIT License" in (Path(modelicons.__file__).parent / "model-icons.LICENSE").read_text(encoding="utf-8")
+    assert "MIT License" in (Path(modelicons.__file__).parent / "model-icons.LICENSE").read_text()
+
+
+def test_brief_windows_sharing_violation_does_not_cache_an_empty_catalog(monkeypatch):
+    from freehand.runtime import osutil
+
+    monkeypatch.setattr(osutil, 'WINDOWS', True)
+    monkeypatch.setattr(modelicons, '_index', None)
+    read_text = Path.read_text
+    attempts = 0
+
+    def busy_once(path, *args, **kwargs):
+        nonlocal attempts
+        if path == modelicons.BUNDLED:
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError('temporarily busy')
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', busy_once)
+    slug = modelicons.icon_for('claude')
+    assert slug and modelicons.svg(slug).startswith(b'<svg')
+    assert attempts == 2
+
+
+def test_catalog_recovers_on_the_next_request_after_an_access_error(monkeypatch):
+    from freehand.runtime import osutil
+
+    monkeypatch.setattr(modelicons, '_index', None)
+    with monkeypatch.context() as busy:
+        def deny(path):
+            raise PermissionError('still busy')
+        busy.setattr(osutil, 'read_text', deny)
+        assert not modelicons.icon_for('claude')
+    assert modelicons.icon_for('claude')

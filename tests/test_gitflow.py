@@ -8,7 +8,6 @@ import subprocess
 
 import pytest
 
-from fakes import terminal_print
 from freehand import gitflow, session
 from repl_driver import wait_until
 from test_server import Client
@@ -28,7 +27,7 @@ def repo(cwd: Path, remote: Path | None = None) -> None:
     git(cwd, "config", "user.name", "Test")
     git(cwd, "config", "user.email", "test@example.invalid")
     git(cwd, "config", "commit.gpgsign", "false")
-    (cwd / "a.txt").write_text("one\n", encoding="utf-8")
+    (cwd / "a.txt").write_text("one\n")
     git(cwd, "add", ".")
     git(cwd, "commit", "-m", "initial")
     if remote:
@@ -42,13 +41,9 @@ def many_branches(cwd: Path, count: int = 205) -> list[str]:
     repo(cwd)
     head = git(cwd, "rev-parse", "HEAD").strip()
     branches = [f"feature/{i:03d}" for i in range(count)]
-    subprocess.run(
-        ["git", "update-ref", "--stdin"],
-        cwd=cwd,
-        input="".join(f"create refs/heads/{branch} {head}\n" for branch in branches).encode("utf-8"),
-        capture_output=True,
-        check=True,
-    )
+    subprocess.run(["git", "update-ref", "--stdin"], cwd=cwd,
+                   input="".join(f"create refs/heads/{branch} {head}\n" for branch in branches).encode(),
+                   capture_output=True, check=True)        # bytes: text mode would send git \r\n on Windows
     git(cwd, "switch", branches[0])
     return [*branches, "main"]
 
@@ -98,7 +93,7 @@ def test_commit_and_push_from_the_header_and_the_pr_page_without_gh(client, tmp_
     repo(cwd, tmp_path / "remote.git")
     git(cwd, "remote", "set-url", "--push", "origin", str(tmp_path / "remote.git"))
     sid = create(client)
-    (cwd / "b.txt").write_text("two\n", encoding="utf-8")
+    (cwd / "b.txt").write_text("two\n")
     status, s = get(client, "git-summary", sid)
     assert status == 200 and s["branch"] == "main" and s["changes"] == 1 and s["changed"] == ["b.txt"]
     assert s["quick"]["action"] == "commit-push"
@@ -107,7 +102,7 @@ def test_commit_and_push_from_the_header_and_the_pr_page_without_gh(client, tmp_
     assert status == 200, done
     assert "add b" in git(tmp_path / "remote.git", "log", "--format=%s", "-1")
     git(cwd, "switch", "-c", "feature")
-    (cwd / "c.txt").write_text("three\n", encoding="utf-8")
+    (cwd / "c.txt").write_text("three\n")
     s = get(client, "git-summary", sid)[1]
     assert s["quick"]["action"] == "commit-push-pr"
     git(cwd, "remote", "set-url", "origin", "git@github.com:me/proj.git")
@@ -131,7 +126,7 @@ def test_a_conversation_in_a_new_worktree_is_listed_under_its_project_and_merges
     assert client.hub.controller(sid).agent.cfg.get("project_instructions") is True     # the project is trusted
     status, again = client.request("/api/sessions", {"cwd": str(cwd), "worktree": {"branch": "fh/task"}})
     assert status == 409 and "already exists" in again["error"]
-    (work / "a.txt").write_text("from the worktree\n", encoding="utf-8")
+    (work / "a.txt").write_text("from the worktree\n")
     s = get(client, "git-summary", sid)[1]
     assert s["worktree"] and s["main"] == str(cwd.resolve())
     status, refused = post(client, "git", sid, action="merge-back", confirm=True)
@@ -139,7 +134,7 @@ def test_a_conversation_in_a_new_worktree_is_listed_under_its_project_and_merges
     git(work, "commit", "-am", "work")
     status, merged = post(client, "git", sid, action="merge-back", confirm=True)
     assert status == 200 and merged["into"] == "main", merged
-    assert (cwd / "a.txt").read_text(encoding="utf-8") == "from the worktree\n"
+    assert (cwd / "a.txt").read_text() == "from the worktree\n"
     listed = {**session.info(session.sessions_dir() / sid), "has_messages": True}
     projects = client.hub.projects(None, found=[listed])
     assert [(p["path"], [r["branch"] for r in p["sessions"]]) for p in projects] == [(str(cwd), ["fh/task"])]
@@ -147,16 +142,15 @@ def test_a_conversation_in_a_new_worktree_is_listed_under_its_project_and_merges
 
 def test_project_scripts_are_the_persons_and_run_in_a_terminal(client):
     cwd = client.hub.cwd
-    cmd = terminal_print("hi-there")
     status, saved = post(client, "scripts", None, folder=str(cwd),
-                         items=[{"name": "Say hi", "command": cmd, "setup": True}])
+                         items=[{"name": "Say hi", "command": "printf 'hi-%s\\n' there", "setup": True}])
     assert status == 200 and saved["items"][0]["setup"] is True
     assert post(client, "scripts", None, folder="/")[0] == 404                  # only a project of the sidebar
     assert post(client, "scripts", None, folder=str(cwd), items=[{"name": "x", "command": "a\nb"}])[0] == 400
     sid = create(client)
     assert get(client, "scripts", sid)[1]["items"][0]["name"] == "Say hi"
-    assert session.load_settings()["project_scripts"][str(cwd)][0]["command"] == cmd
-    status, term = post(client, "terminal", sid, action="start", command=cmd, name="Say hi")
+    assert session.load_settings()["project_scripts"][str(cwd)][0]["command"] == "printf 'hi-%s\\n' there"
+    status, term = post(client, "terminal", sid, action="start", command="printf 'hi-%s\\n' there", name="Say hi")
     assert status == 200 and term["name"] == "Say hi"
 
     def output():
@@ -168,18 +162,18 @@ def test_project_scripts_are_the_persons_and_run_in_a_terminal(client):
 def test_one_file_is_put_back_and_the_rest_stay(client):
     sid = create(client)
     c = client.hub.controller(sid)
-    (c.cwd / "keep.txt").write_text("before", encoding="utf-8")
-    (c.cwd / "back.txt").write_text("before", encoding="utf-8")
+    (c.cwd / "keep.txt").write_text("before")
+    (c.cwd / "back.txt").write_text("before")
     commit = c.snaps.checkpoint("turn A")
-    (c.cwd / "keep.txt").write_text("after", encoding="utf-8")
-    (c.cwd / "back.txt").write_text("after", encoding="utf-8")
-    (c.cwd / "new.txt").write_text("made", encoding="utf-8")
+    (c.cwd / "keep.txt").write_text("after")
+    (c.cwd / "back.txt").write_text("after")
+    (c.cwd / "new.txt").write_text("made")
     c.report_changes(commit)
     status, done = client.request(f"/api/sessions/{sid}/revert-files", {"paths": ["back.txt", "new.txt"]})
     assert status == 200, done
     assert sorted(f["path"] for f in done["files"]) == ["back.txt", "new.txt"]
-    assert (c.cwd / "back.txt").read_text(encoding="utf-8") == "before" and not (c.cwd / "new.txt").exists()
-    assert (c.cwd / "keep.txt").read_text(encoding="utf-8") == "after"
+    assert (c.cwd / "back.txt").read_text() == "before" and not (c.cwd / "new.txt").exists()
+    assert (c.cwd / "keep.txt").read_text() == "after"
     assert any("back.txt" in n for n in c.agent.notes)
     assert [f["path"] for f in client.request(f"/api/sessions/{sid}/changes")[1]["files"]] == ["keep.txt"]
 
@@ -205,10 +199,10 @@ def test_push_rejects_leading_dash_branch_name(client):
     evil = cwd / "evil.sh"
     evil.write_text("#!/bin/sh\ntouch PWNED_BY_GITFLOW_PUSH\n")
     evil.chmod(0o755)
-    # Windows forbids a '.' trailing-dot directory segment when creating loose refs under .git/refs/heads/.
-    branch = "--receive-pack=evil.sh" if os.name == "nt" else "--receive-pack=./evil.sh"
-    git(cwd, "update-ref", f"refs/heads/{branch}", "HEAD")
-    git(cwd, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+    # Windows cannot store a ref with a path component ending in a dot.
+    ref = "refs/heads/--example" if os.name == "nt" else "refs/heads/--receive-pack=./evil.sh"
+    git(cwd, "update-ref", ref, "HEAD")
+    git(cwd, "symbolic-ref", "HEAD", ref)
     git(cwd, "remote", "add", "origin", ".")
 
     with pytest.raises(WorkbenchError, match="Invalid branch name"):
@@ -220,3 +214,76 @@ def test_push_rejects_leading_dash_branch_name(client):
     assert status == 400 and "Invalid branch name" in data["error"]
     assert not (cwd / "PWNED_BY_GITFLOW_PUSH").exists()
 
+
+def test_file_revert_refuses_a_directory_before_touching_any_selected_file(client):
+    sid = create(client)
+    c = client.hub.controller(sid)
+    notes = c.cwd / "notes"
+    notes.write_text("original")
+    commit = c.snaps.checkpoint("remove notes")
+    notes.unlink()
+    c.report_changes(commit)
+    notes.mkdir()
+    (notes / "mine.txt").write_text("mine")
+    other = c.cwd / "a.txt"
+    other.write_text("keep")
+    status, data = client.request(f"/api/sessions/{sid}/revert-files", {"paths": ["a.txt", "notes"]})
+    assert status == 409 and "notes" in data["error"]
+    assert other.read_text() == "keep" and (notes / "mine.txt").read_text() == "mine"
+    assert not c.agent.notes
+
+
+def test_file_revert_recovery_is_bound_to_the_selection_and_preserves_new_edits(client):
+    sid = create(client)
+    c = client.hub.controller(sid)
+    base = f"/api/sessions/{sid}"
+    a, b = c.cwd / "a.txt", c.cwd / "b.txt"
+    a.write_text("original")
+    commit = c.snaps.checkpoint("edit files")
+    a.write_text("agent")
+    c.report_changes(commit)
+    a.write_text("manual")
+    b.write_text("personal")
+    first = client.request(base + "/revert-files", {"paths": [a.name]})[1]["recovery"]
+    second = client.request(base + "/revert-files", {"paths": [b.name]})[1]["recovery"]
+    assert a.read_text() == "original" and not b.exists()
+    assert client.request(base + "/put-back", {"recovery": first})[0] == 200
+    assert a.read_text() == "manual" and not b.exists()
+    assert client.request(base + "/put-back", {"recovery": first})[0] == 409
+    b.write_text("newer")
+    assert client.request(base + "/put-back", {"recovery": second})[0] == 409
+    assert b.read_text() == "newer"
+
+
+def test_file_revert_refuses_a_stale_confirmation(client):
+    sid = create(client)
+    c = client.hub.controller(sid)
+    base = f"/api/sessions/{sid}"
+    path = c.cwd / "notes.txt"
+    commit = c.snaps.checkpoint("add notes")
+    path.write_text("shown")
+    c.report_changes(commit)
+    preview = client.request(base + "/changes")[1]
+    body = {"paths": [path.name], "commit": preview["commit"], "to": preview["to"]}
+    path.write_text("newer")
+    assert client.request(base + "/revert-files", body)[0] == 409
+    assert path.read_text() == "newer"
+    path.write_text("shown")
+    c.snaps.checkpoint("new turn")
+    assert client.request(base + "/revert-files", body)[0] == 409
+    assert path.read_text() == "shown"
+
+
+def test_file_recovery_never_replaces_a_new_directory(client):
+    sid = create(client)
+    c = client.hub.controller(sid)
+    base = f"/api/sessions/{sid}"
+    path = c.cwd / "notes"
+    commit = c.snaps.checkpoint("add notes")
+    path.write_text("new")
+    c.report_changes(commit)
+    recovery = client.request(base + "/revert-files", {"paths": [path.name]})[1]["recovery"]
+    path.mkdir()
+    (path / "mine.txt").write_text("keep")
+    assert client.request(base + "/put-back", {"recovery": recovery})[0] == 409
+    assert (path / "mine.txt").read_text() == "keep"

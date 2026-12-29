@@ -10,12 +10,13 @@ different commit on `main`.
 The shared checks include:
 
 - one quick gate for Python lint, JavaScript/workflow syntax, CI contracts, documentation assets and package builds;
-- non-browser tests on macOS and Linux, each on Python 3.10 and 3.14;
-- real-browser tests on both macOS and Linux, on Python 3.10, in three deterministic shards per OS;
+- non-browser tests on macOS, Linux and Windows, each on Python 3.10 and 3.14;
+- real-browser tests on both macOS and Linux, on Python 3.10, in four and three shards respectively;
+  Windows checks navigation, Git, the terminal and image copy/save in Chrome. On all three platforms
   Chrome is required, so a missing browser fails rather than silently skipping the suite;
 - standard-library runtime imports on Python 3.9;
-- installation through `install.sh` on Linux;
-- a clean desktop `bun install`, `bun audit` including build dependencies, and
+- installation through `install.sh` on Linux and repeated `install.ps1` installation on Windows;
+- a clean desktop `bun install --frozen-lockfile`, `bun audit` including build dependencies, and
   `bun run test:build-deps` to exercise the patched build libraries, plus `bun run test:updates` for offline
   release discovery, installation guards, real updater architecture selection, metadata merging and draft protection;
 - a final result that rejects failed, cancelled, missing or unexpectedly skipped checks.
@@ -31,7 +32,7 @@ are a separate, optional nightly workflow and are not release gates.
 
 ## Desktop build dependencies
 
-Use Node 22.12 or later, as required by the current Electron toolchain.
+Use Bun, Node 22.12 or later, as required by the current Electron toolchain.
 
 `desktop/bun.lock` locks cross-spawn to a patched 7.x release for
 [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m).
@@ -43,33 +44,35 @@ The minimatch override crosses a major version because patched 9.x/10.x releases
 `bun run test:build-deps` checks electron-builder's actual inclusion/exclusion filters and the glob API used by
 `@electron/universal`, plus cross-spawn argument handling. It also checks the build configuration against the
 builder schema and validates deb/RPM package metadata through FPM. Run it after any dependency update. Remove
-the override when the upstream consumers use patched versions themselves. Do not run `npm audit fix --force` blindly:
+the override when the upstream consumers use patched versions themselves. Do not run `bun audit fix` blindly:
 it can select a different electron-builder major and change packaging/signing behaviour.
 
-`bun audit` fails on every moderate or worse advisory except reviewed advisories.
-`ACCEPTED` table. An exception is only for an advisory whose range covers installed code that does not contain the
-flaw and that no patched release or safe override can replace. It names the reviewed package versions and an expiry
-date. Remove it as soon as the dependency can be updated.
+CI runs `bun audit` at moderate severity or higher. The exception for GHSA-c6wh-w8c3-cv3g covers glob 7.2.3,
+which lacks the affected Ignore class in glob 9+. Review the exception by 2027-02-28 or when glob changes.
 
-Dependabot checks npm dependencies in `/desktop` weekly. To reproduce the dependency checks locally:
+To reproduce the dependency checks locally:
 
 ```sh
 cd desktop
-bun install
-bun audit --audit-level=moderate
+bun install --frozen-lockfile
+bun audit --audit-level=moderate --ignore GHSA-c6wh-w8c3-cv3g
 bun run test:build-deps
 bun run test:updates
 ```
 
 ## Platform targets
 
-- CLI and web: macOS and Linux, including Linux under WSL2. Native Windows: **coming soon**.
-- Desktop: macOS Apple Silicon/Intel and Linux x64; the release matrix uses native macOS runners and Ubuntu 24.04.
+- CLI and web: macOS, Linux (including WSL2) and native Windows (Preview). All use the same
+  `freehand-ai` distribution and version; adding support does not trigger a separate release.
+- Desktop: macOS Apple Silicon/Intel, Linux x64 and Windows x64 (Preview); the release matrix uses native macOS runners,
+  Ubuntu 24.04 and Windows Server 2025.
   Linux outputs are AppImage, deb and x86_64 RPM (for Fedora). The Ubuntu runner installs `rpm` and `xz-utils`
   for RPM packaging. All three formats are kept as workflow artifacts and, when `publish` is enabled, uploaded
   to the draft GitHub release. This does not create a dnf repository. Other Linux distributions are not tested
   by this matrix; Linux ARM64 desktop packages and WSL2 desktop GUI builds are not covered.
-  Native Windows desktop: **coming soon**.
+  The Windows installer is unsigned, so it is part of preview releases only. The release runner installs it, starts the
+  app, reinstalls it and removes it before the publishing job accepts it. Background downloads rely on the GitHub
+  release asset digest, not a Windows latest.yml. Local builds are named `Freehand-Beta-Setup-*.exe`.
 
 A configured workflow is not evidence that a signed installer has shipped. See
 [desktop/README.md](../desktop/README.md) for signing, notarization and update-feed requirements.
@@ -98,7 +101,8 @@ A configured workflow is not evidence that a signed installer has shipped. See
    the draft public, verify the signatures/notarization and perform the desktop update acceptance tests below.
    For RPM, use a clean Fedora x86_64 machine to install with dnf, query the installed version with
    `rpm -q freehand-desktop`, launch from the application menu, upgrade and remove with dnf (see the
-   [RPM instructions](../desktop/README.md#install-the-rpm-on-fedora)).
+   [RPM instructions](../desktop/README.md#install-the-rpm-on-fedora)). On Windows, download the installer with a
+   browser and check the SmartScreen steps in the [Windows guide](windows.md).
 
 Do not treat local partial test results or dependency-audit success as a substitute for the complete release checks.
 
@@ -120,9 +124,10 @@ Before advertising automatic updates, test two consecutive signed builds with th
    the app.
 4. Install and confirm the new app **and bundled CLI** versions, service restart, and retained sessions/settings/drafts.
    Repeat on Linux x64 for AppImage and deb, including package-manager permission failure and service recovery.
-   RPM clients should offer the matching RPM download for a manual dnf upgrade, not an AppImage or deb.
-5. For an unsigned preview, confirm the button opens the correct architecture's official installer instead of native
-   installation. Clearly label the manual-install requirement in the release notes.
+   Check Fedora RPM with dnf and Windows x64 with `Freehand-Setup-VERSION.exe`. Verify background downloads,
+   idle-quit installation, authorization refusal, digest mismatches and the automatic update switch on each target.
+5. For ad-hoc signed Mac previews, confirm that Finder reveals the verified DMG for manual installation and that
+   **Later** followed by **Check for updates** reuses the file. Label the manual step in the release notes.
 
 The published 0.1.0/0.1.1 clients require a one-time manual installation of a release containing the new updater.
 Repository code and offline tests cannot retroactively repair those binaries or prove a signed end-to-end upgrade.

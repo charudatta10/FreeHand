@@ -4,8 +4,6 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
-import ctypes
-import ctypes.wintypes
 import json
 import os
 import queue
@@ -19,46 +17,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-try:
-    import msvcrt
-except ImportError:
-    msvcrt = None
-
-# Windows API for PeekNamedPipe to check if data is available on a pipe
-if os.name == "nt" and msvcrt is not None:
-    _kernel32 = ctypes.windll.kernel32
-    _PeekNamedPipe = _kernel32.PeekNamedPipe
-    _PeekNamedPipe.argtypes = [
-        ctypes.wintypes.HANDLE,  # hNamedPipe
-        ctypes.wintypes.LPVOID,  # lpBuffer
-        ctypes.wintypes.DWORD,   # nBufferSize
-        ctypes.POINTER(ctypes.wintypes.DWORD),  # lpBytesRead
-        ctypes.POINTER(ctypes.wintypes.DWORD),  # lpTotalBytesAvail
-        ctypes.POINTER(ctypes.wintypes.DWORD),  # lpBytesLeftThisMessage
-    ]
-    _PeekNamedPipe.restype = ctypes.wintypes.BOOL
-
-    # A pipe whose writer is gone reports itself through a failure with one of these codes.
-    _PIPE_EOF_ERRORS = (38, 109, 233)   # ERROR_HANDLE_EOF, ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
-
-    def _pipe_bytes_available(fd: int) -> int:
-        """Bytes waiting in a Windows pipe, or -1 when the client closed it and no more will come."""
-        try:
-            handle = msvcrt.get_osfhandle(fd)
-            total_avail = ctypes.wintypes.DWORD()
-            result = _PeekNamedPipe(handle, None, 0, None, ctypes.byref(total_avail), None)
-            if result:
-                return total_avail.value
-            if _kernel32.GetLastError() in _PIPE_EOF_ERRORS:
-                return -1
-        except (OSError, AttributeError):
-            pass
-        return 0
-else:
-    def _pipe_bytes_available(fd: int) -> int:
-        return 0
-
 from freehand import __version__, acp_mcp, control, mcp, session
+from freehand.runtime import osutil
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -367,7 +327,7 @@ class Server:
             directory = session.sessions_dir() / sid
             if directory.is_symlink() or not (directory / "config.json").is_file():
                 raise RpcError(-32602, "Session not found.")
-            config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+            config = json.loads(osutil.read_text((directory / "config.json")))
             if Path(config["workdir"]).resolve() != cwd:
                 raise RpcError(-32602, "cwd does not match the saved session directory.")
             old = self.sessions.get(sid)
@@ -420,13 +380,8 @@ class Stdio:
         self.queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
         self.stopped = threading.Event()
         self.done = threading.Event()
-        self.stuck = threading.Event()      # the write to the client is blocked and was given up on
-        self.writing = 0.0                  # when the current write to the client started, 0 while idle
         self.thread = threading.Thread(target=self.write, name="freehand-acp-stdout", daemon=True)
         self.thread.start()
-        if os.name == "nt":
-            self.watchdog = threading.Thread(target=self.watch, name="freehand-acp-stdout-watch", daemon=True)
-            self.watchdog.start()
 
     def send(self, msg: dict[str, Any]) -> None:
         if self.stopped.is_set():
@@ -439,24 +394,9 @@ class Stdio:
                 self.queue.put(data, timeout=.1)
                 return
 
-    def watch(self) -> None:
-        """Give up on a client that stopped reading. A Windows pipe write blocks until the client reads, and the pipe
-        cannot report the room left in it, so the blocked write is timed out from the side."""
-        while not self.stopped.is_set():
-            time.sleep(.05)
-            since = self.writing
-            if since and time.monotonic() - since > self.STALL_S:
-                self.stuck.set()
-                self.stopped.set()
-                return
-
     def write(self) -> None:
         fd = sys.stdout.fileno()
-        if os.name == "nt":
-            # On Windows, use msvcrt to set binary mode
-            msvcrt.setmode(fd, os.O_BINARY)
-        else:
-            os.set_blocking(fd, False)
+        os.set_blocking(fd, False)
         try:
             while not self.stopped.is_set():
                 try:
@@ -470,23 +410,11 @@ class Stdio:
                     if time.monotonic() > deadline:
                         self.stopped.set()
                         break
-                    if os.name == "nt":
-                        # A Windows pipe write blocks while the client does not read: the watchdog gives up on it.
-                        self.writing = time.monotonic()
+                    if select.select([], [fd], [], .1)[1]:
                         try:
-                            n = os.write(fd, data)
-                        except OSError:
-                            self.stopped.set()
-                            break
-                        finally:
-                            self.writing = 0.0
-                        data = data[n:]
-                    else:
-                        if select.select([], [fd], [], .1)[1]:
-                            try:
-                                data = data[os.write(fd, data):]
-                            except BlockingIOError:
-                                continue
+                            data = data[os.write(fd, data):]
+                        except BlockingIOError:
+                            continue
         except OSError:
             pass
         finally:
@@ -503,85 +431,30 @@ def run(overrides: dict[str, Any] | None = None) -> int:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
-
     try:
-        # On Windows, use a thread to read from stdin since select doesn't work for pipes
-        if os.name == "nt":
-            stdin_queue: queue.Queue[bytes] = queue.Queue()
-            stdin_stopped = threading.Event()
-
-            def read_stdin() -> None:
-                fd = sys.stdin.fileno()
-                if msvcrt is not None:
-                    msvcrt.setmode(fd, os.O_BINARY)
-                try:
-                    while not stdin_stopped.is_set():
-                        # A Windows pipe cannot be waited on: the amount waiting is asked for first, and a read of a
-                        # pipe whose writer is gone returns nothing at all. The end of the input is told by a pipe
-                        # that reports itself broken.
-                        avail = _pipe_bytes_available(fd)
-                        if avail < 0:
-                            break
-                        if avail == 0:
-                            time.sleep(.01)
-                            continue
-                        chunk = os.read(fd, min(65536, avail))
-                        if not chunk:
-                            break
-                        stdin_queue.put(chunk)
-                except OSError:
-                    pass
-                finally:
-                    stdin_stopped.set()
-
-            stdin_thread = threading.Thread(target=read_stdin, name="freehand-acp-stdin", daemon=True)
-            stdin_thread.start()
-
-            try:
-                while not wire.stopped.is_set():
-                    try:
-                        chunk = stdin_queue.get(timeout=0.1)
-                    except queue.Empty:
-                        # The reader stops on end of input: nothing more will arrive, so the connection is over.
-                        if stdin_stopped.is_set():
-                            break
-                        continue
-                    buffer += chunk
-                    while b"\n" in buffer:
-                        raw, buffer = buffer.split(b"\n", 1)
-                        if len(raw) > MAX_BYTES:
-                            raise RpcError(-32600, "ACP message exceeds 16 MiB.")
-                        server.receive(raw)
-                    if len(buffer) > MAX_BYTES:
-                        raise RpcError(-32600, "ACP message exceeds 16 MiB.")
-            finally:
-                stdin_stopped.set()
-                stdin_thread.join(timeout=1)
-        else:
-            fd = sys.stdin.fileno()
-            while not wire.stopped.is_set():
-                if not select.select([fd], [], [], .1)[0]:
-                    continue
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                buffer += chunk
-                while b"\n" in buffer:
-                    raw, buffer = buffer.split(b"\n", 1)
-                    if len(raw) > MAX_BYTES:
-                        raise RpcError(-32600, "ACP message exceeds 16 MiB.")
-                    server.receive(raw)
-                if len(buffer) > MAX_BYTES:
+        fd = sys.stdin.fileno()
+        while not wire.stopped.is_set():
+            if not select.select([fd], [], [], .1)[0]:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buffer += chunk
+            while b"\n" in buffer:
+                raw, buffer = buffer.split(b"\n", 1)
+                if len(raw) > MAX_BYTES:
                     raise RpcError(-32600, "ACP message exceeds 16 MiB.")
+                server.receive(raw)
+            if len(buffer) > MAX_BYTES:
+                raise RpcError(-32600, "ACP message exceeds 16 MiB.")
     except RpcError as exc:
         wire.send({"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": exc.message}})
     except (KeyboardInterrupt, BrokenPipeError):
         pass
-
-    with contextlib.suppress(KeyboardInterrupt):
-        server.close()
-    wire.done.set()
-    # A writer that gave up on a client that stopped reading stays blocked in the pipe: do not wait for it.
-    wire.thread.join(1 if wire.stuck.is_set() else 6)
-    signal.signal(signal.SIGTERM, previous)
+    finally:
+        with contextlib.suppress(KeyboardInterrupt):
+            server.close()
+        wire.done.set()
+        wire.thread.join(6)
+        signal.signal(signal.SIGTERM, previous)
     return 0

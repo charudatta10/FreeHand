@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -9,7 +10,6 @@ from urllib.parse import quote
 
 import pytest
 
-from fakes import assert_private_to_owner, terminal_print, terminal_sleep
 from freehand import session, workbench, workbench_state
 from freehand.runtime import auth
 from freehand.snapshots import SnapshotError
@@ -44,7 +44,7 @@ def post(client, route, sid=None, **data):
 def git(cwd, *args):
     return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                            "-c", "commit.gpgsign=false", *args], cwd=cwd, capture_output=True,
-                          text=True, encoding="utf-8", check=True).stdout
+                          text=True, check=True).stdout
 
 
 def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path):
@@ -59,7 +59,8 @@ def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path
         assert other.request("/api/workbench/state", token=False)[0] == 403
         assert other.request("/api/workbench/state", {"changes": {}}, headers={"Origin": "https://bad.test"})[0] == 403
         assert post(other, "state", changes={"not-a-preference": "x"})[0] == 400
-        assert_private_to_owner(auth.home() / "workbench.sqlite3")
+        if os.name != "nt":  # Windows keeps the file private through the profile directory, not mode bits
+            assert (auth.home() / "workbench.sqlite3").stat().st_mode & 0o777 == 0o600
     finally:
         other.close()
     assert post(client, "state", changes={"freehand.drafts": {"a": None}})[0] == 200
@@ -90,7 +91,7 @@ def test_pdf_is_data_only_with_size_and_magic_checks(client):
     headers, data = client.raw(f"/api/sessions/{sid}/pdf?path=report.pdf")
     assert data == path.read_bytes() and headers["Content-Type"] == "application/pdf"
     assert "sandbox" in headers["Content-Security-Policy"]
-    path.write_text("<script>evil()</script>", encoding="utf-8")
+    path.write_text("<script>evil()</script>")
     assert client.request(f"/api/sessions/{sid}/pdf?path=report.pdf")[0] == 415
     path.write_bytes(b"%PDF-" + b"x" * 30_000_000)
     assert client.request(f"/api/sessions/{sid}/file-preview?path=report.pdf")[0] == 413
@@ -99,17 +100,17 @@ def test_pdf_is_data_only_with_size_and_magic_checks(client):
 def test_export_and_project_promotion_preserve_old_context(client, tmp_path):
     sid = create(client, True)
     c = client.hub.controller(sid)
-    (c.cwd / "a.txt").write_text("hello", encoding="utf-8")
+    (c.cwd / "a.txt").write_text("hello")
     old_cfg = (c.dir / "config.json").read_bytes()
     c.agent.save_transcript()
     old_transcript = (c.dir / "transcript.json").read_bytes()
     target = tmp_path / "copy.txt"
     assert post(client, "save-as", sid, path="a.txt", destination=str(target))[0] == 200
-    assert target.read_text(encoding="utf-8") == "hello"
+    assert target.read_text() == "hello"
     assert post(client, "save-as", sid, path="a.txt", destination=str(target))[0] == 409
     project = tmp_path / "promoted"
     assert post(client, "promote", sid, destination=str(project))[0] == 200
-    assert (project / "a.txt").read_text(encoding="utf-8") == "hello" and (c.cwd / "a.txt").exists()
+    assert (project / "a.txt").read_text() == "hello" and (c.cwd / "a.txt").exists()
     assert (c.dir / "config.json").read_bytes() == old_cfg
     assert (c.dir / "transcript.json").read_bytes() == old_transcript
     assert session.trust(project) is None
@@ -162,30 +163,79 @@ def test_git_operations_and_isolated_worktree(client):
     sid = create(client)
     cwd = client.hub.cwd
     git(cwd, "init", "-b", "main")
-    (cwd / "a space.txt").write_text("first\n", encoding="utf-8")
+    (cwd / "a space.txt").write_text("first\n")
     assert post(client, "git", sid, action="stage", paths=["a space.txt"])[0] == 200
     assert get(client, "git", sid)[1]["files"][0]["index"] == "A"
     assert post(client, "git", sid, action="unstage", paths=["a space.txt"])[0] == 200
     assert get(client, "git", sid)[1]["files"][0]["index"] == "?"
     git(cwd, "add", ".")
     git(cwd, "commit", "-m", "initial")
-    (cwd / "a space.txt").write_text("second\n", encoding="utf-8")
+    (cwd / "a space.txt").write_text("second\n")
     diff = get(client, "git-diff", sid, path="a space.txt")[1]
     assert "+second" in diff["patch"] and "-first" in diff["patch"]
     assert post(client, "git", sid, action="discard", paths=["a space.txt"])[0] == 400
     assert post(client, "git", sid, action="discard", paths=["a space.txt"], confirm=True)[0] == 200
-    assert (cwd / "a space.txt").read_text(encoding="utf-8") == "first\n"
+    assert (cwd / "a space.txt").read_text() == "first\n"
     assert post(client, "git", sid, action="stage", paths=["../outside"])[0] == 403
     status, new = post(client, "git", sid, action="worktree-add", branch="task-isolated")
     assert status == 200, new
     path = Path(new["path"])
     assert path.is_dir() and path != cwd
-    (path / "a space.txt").write_text("isolated\n", encoding="utf-8")
-    assert (cwd / "a space.txt").read_text(encoding="utf-8") == "first\n"
+    (path / "a space.txt").write_text("isolated\n")
+    assert (cwd / "a space.txt").read_text() == "first\n"
     assert post(client, "git", sid, action="worktree-remove", path=str(path), confirm=True)[0] == 409
     git(path, "restore", "a space.txt")
     assert post(client, "git", sid, action="worktree-remove", path=str(path), confirm=True)[0] == 200
     assert not path.exists()
+
+
+def test_git_panel_operates_on_the_selected_symbolic_link(client):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    target = cwd / "target.md"
+    target.write_text("original\n")
+    git(cwd, "add", "target.md")
+    git(cwd, "commit", "-m", "initial")
+    target.write_text("separate edit\n")
+    link = cwd / "link.md"
+    link.symlink_to("target.md")
+
+    status, preview = get(client, "git-diff", sid, path=link.name, untracked="1")
+    assert status == 200 and preview["patch"] == "+target.md"
+    assert post(client, "git", sid, action="stage", paths=[link.name])[0] == 200
+    assert git(cwd, "diff", "--cached", "--name-only").splitlines() == [link.name]
+    assert "target.md" in get(client, "git-diff", sid, path=link.name, staged="1")[1]["patch"]
+    assert post(client, "git", sid, action="unstage", paths=[link.name])[0] == 200
+    assert git(cwd, "diff", "--cached", "--name-only") == ""
+    git(cwd, "add", link.name)
+    link.unlink()
+    link.symlink_to("missing.md")
+    assert post(client, "git", sid, action="discard", paths=[link.name], confirm=True)[0] == 200
+    assert link.readlink() == Path("target.md")
+    assert target.read_text() == "separate edit\n"
+    (cwd / "directory-link").symlink_to(cwd.parent, target_is_directory=True)
+    assert get(client, "git-diff", sid, path="directory-link/file", untracked="1")[0] == 403
+
+
+def test_discard_retargeted_link_preserves_edit_to_its_new_target(client):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    target = cwd / "second.txt"
+    target.write_text("original\n")
+    (cwd / "first.txt").write_text("first\n")
+    link = cwd / "current"
+    link.symlink_to("first.txt")
+    git(cwd, "add", "first.txt", target.name, link.name)
+    git(cwd, "commit", "-m", "initial")
+    link.unlink()
+    link.symlink_to(target.name)
+    target.write_text("independent edit\n")
+
+    assert post(client, "git", sid, action="discard", paths=[link.name], confirm=True)[0] == 200
+    assert target.read_text() == "independent edit\n"
+    assert link.readlink() == Path("first.txt")
 
 
 def test_terminal_interaction_interrupt_and_owner_isolation(client):
@@ -194,16 +244,17 @@ def test_terminal_interaction_interrupt_and_owner_isolation(client):
     assert status == 200, terminal
     tid = terminal["id"]
     assert post(client, "terminal", other, action="input", id=tid, text="echo wrong\n")[0] == 404
-    assert post(client, "terminal", sid, action="input", id=tid, text=terminal_print("term-ready") + "\n")[0] == 200
+    assert post(client, "terminal", sid, action="input", id=tid, text="printf 'term-%s\\n' ready\n")[0] == 200
     def output():
         return get(client, "terminals", sid, id=tid)[1]["items"][0]["output"]
     wait_until(lambda: "term-ready" in output(), what="interactive terminal output")
     assert post(client, "terminal", sid, action="resize", id=tid, rows=40, cols=110)[0] == 200
-    post(client, "terminal", sid, action="input", id=tid, text=terminal_sleep(30) + "\n")
-    time.sleep(0.2)
+    post(client, "terminal", sid, action="input", id=tid, text="sleep 30\n")
+    # Git Bash takes a moment to start a program; a Ctrl-C that arrives before it has started is lost.
+    time.sleep(3 if os.name == "nt" else 0.2)
     assert post(client, "terminal", sid, action="input", id=tid, text="\x03")[0] == 200
-    time.sleep(0.5)                               # the shell is still putting the interrupted line away
-    post(client, "terminal", sid, action="input", id=tid, text=terminal_print("after-interrupt") + "\n")
+    time.sleep(1 if os.name == "nt" else 0)      # and what is typed before it has taken the Ctrl-C is thrown away
+    post(client, "terminal", sid, action="input", id=tid, text="printf 'after-%s\\n' interrupt\n")
     wait_until(lambda: "after-interrupt" in output(), what="terminal interrupt")
     assert post(client, "terminal", sid, action="close", id=tid)[0] == 200
     assert not get(client, "terminals", sid)[1]["items"]
@@ -214,45 +265,63 @@ def test_safe_undo_preserves_other_files_and_refuses_same_file_edit(client):
     sid = create(client)
     c = client.hub.controller(sid)
     file = c.cwd / "mine.txt"
-    file.write_text("before", encoding="utf-8")
+    file.write_text("before")
     commit = c.snaps.checkpoint("turn A")
-    file.write_text("after A", encoding="utf-8")
+    file.write_text("after A")
     c.report_changes(commit)
-    (c.cwd / "external.txt").write_text("not the model", encoding="utf-8")
+    (c.cwd / "external.txt").write_text("not the model")
     assert client.request(f"/api/sessions/{sid}/undo", {})[0] == 200
-    assert file.read_text(encoding="utf-8") == "before" and (c.cwd / "external.txt").read_text(encoding="utf-8") == "not the model"
+    assert file.read_text() == "before" and (c.cwd / "external.txt").read_text() == "not the model"
     commit = c.snaps.checkpoint("another A")
-    file.write_text("A", encoding="utf-8")
+    file.write_text("A")
     c.report_changes(commit)
-    file.write_text("later editor", encoding="utf-8")
+    file.write_text("later editor")
     status, data = client.request(f"/api/sessions/{sid}/undo", {})
     assert status == 409 and "changed after" in data["error"]
-    assert file.read_text(encoding="utf-8") == "later editor"
+    assert file.read_text() == "later editor"
 
 
 def test_safe_undo_refuses_ambiguous_overlapping_turns(client):
     a, b = [client.hub.controller(create(client)) for _ in range(2)]
     ca = a.snaps.checkpoint("A start")
     cb = b.snaps.checkpoint("B start")
-    (a.cwd / "shared.txt").write_text("overlap", encoding="utf-8")
+    (a.cwd / "shared.txt").write_text("overlap")
     b.report_changes(cb)
     a.report_changes(ca)
     with pytest.raises(SnapshotError, match="overlapped"):
         a.snaps.undo()
-    assert (a.cwd / "shared.txt").read_text(encoding="utf-8") == "overlap"
+    assert (a.cwd / "shared.txt").read_text() == "overlap"
 
 
 def test_health_invalid_config_backup_and_no_model_calls(client):
-    session.settings_path().write_text("{broken", encoding="utf-8")
+    session.settings_path().write_text("{broken")
     data = get(client, "health")[1]
     assert not data["config_ok"] and data["git"]
     assert client.request("/api/sessions", {"project": None})[0] == 409
     status, done = post(client, "repair-config", confirm=True)
-    assert status == 200 and Path(done["backup"]).read_text(encoding="utf-8") == "{broken"
+    assert status == 200 and Path(done["backup"]).read_text() == "{broken"
     assert session.read_settings() == {} and get(client, "health")[1]["config_ok"]
     assert get(client, "usage")[1]["items"] == []
     assert get(client, "tasks")[1]["items"] == []
     assert get(client, "not-a-route")[0] == 409
+
+
+def test_returned_followups_survive_missed_events_until_their_draft_is_saved(client):
+    sid = create(client)
+    c = client.hub.controller(sid)
+    path = f"/api/sessions/{sid}?history=recent"
+    c.emit({"type": "returned", "texts": ["first"]})
+    first, = client.request(path)[1]["returned"]
+    receipt = {first["return_id"]: sid}
+    # The snapshot is not a destructive read, even after the SSE replay window expires.
+    for _ in range(c.buffer.maxlen):
+        c.emit({"type": "text", "delta": "x"})
+    assert post(client, "state", changes={"invalid": "value"}, returns=receipt)[0] == 400
+    assert client.request(path)[1]["returned"] == [first]
+    c.emit({"type": "returned", "texts": ["second"]})
+    assert post(client, "state", changes={"freehand.drafts": {sid: "first"}}, returns=receipt)[0] == 200
+    remaining, = client.request(path)[1]["returned"]
+    assert remaining["texts"] == ["second"]
 
 
 def test_state_bad_values_are_transactional():
@@ -276,12 +345,12 @@ def test_out_of_order_unload_writes_cannot_replace_newer_draft():
 def test_explicit_project_move_leaves_original_context_and_empty_folder(client, tmp_path):
     sid = create(client, True)
     c = client.hub.controller(sid)
-    (c.cwd / "a.txt").write_text("move me", encoding="utf-8")
+    (c.cwd / "a.txt").write_text("move me")
     destination = tmp_path / "moved-project"
     assert post(client, "promote", sid, destination=str(destination), move=True)[0] == 400
     status, data = post(client, "promote", sid, destination=str(destination), move=True, confirm=True)
     assert status == 200 and not data["original_kept"]
-    assert (destination / "a.txt").read_text(encoding="utf-8") == "move me" and c.cwd.is_dir() and not list(c.cwd.iterdir())
+    assert (destination / "a.txt").read_text() == "move me" and c.cwd.is_dir() and not list(c.cwd.iterdir())
     assert session.info(c.dir)["cwd"] == str(c.cwd)
 
 
@@ -289,10 +358,10 @@ def test_legacy_or_unfinished_undo_is_not_assumed_to_be_this_sessions_work(clien
     sid = create(client)
     c = client.hub.controller(sid)
     c.snaps.checkpoint("no recorded turn end")
-    (c.cwd / "external.txt").write_text("unknown authorship", encoding="utf-8")
+    (c.cwd / "external.txt").write_text("unknown authorship")
     status, data = client.request(f"/api/sessions/{sid}/undo", {})
     assert status == 409 and "authorship" in data["error"]
-    assert (c.cwd / "external.txt").read_text(encoding="utf-8") == "unknown authorship"
+    assert (c.cwd / "external.txt").read_text() == "unknown authorship"
 
 
 def test_git_commit_branch_remote_configuration_and_history(client):
@@ -303,7 +372,7 @@ def test_git_commit_branch_remote_configuration_and_history(client):
     git(cwd, "config", "user.email", "workbench@example.invalid")
     git(cwd, "config", "commit.gpgsign", "false")
     git(cwd, "config", "core.hooksPath", str(cwd / "no-hooks"))
-    (cwd / "note.txt").write_text("hello\n", encoding="utf-8")
+    (cwd / "note.txt").write_text("hello\n")
     assert post(client, "git", sid, action="stage", paths=["note.txt"])[0] == 200
     assert post(client, "git", sid, action="commit", message="Workbench commit")[0] == 200
     state = get(client, "git", sid)[1]
@@ -325,8 +394,9 @@ def test_git_commit_branch_remote_configuration_and_history(client):
 def test_editor_argv_and_busy_folder_writes(client, monkeypatch):
     sid = create(client)
     c = client.hub.controller(sid)
-    (c.cwd / "a space.py").write_text("pass\n", encoding="utf-8")
+    (c.cwd / "a space.py").write_text("pass\n")
     calls = []
+    monkeypatch.setattr(workbench.osutil, "WINDOWS", False)
     monkeypatch.setattr(workbench, "run", lambda cwd, args, timeout=20: calls.append(args) or "")
     assert post(client, "editor", sid, editor="code", path="a space.py", line=7)[0] == 200
     assert calls == [["code", "--goto", str(c.cwd / "a space.py") + ":7"]]
@@ -378,7 +448,7 @@ def test_compaction_settings_defaults_validation_and_current_session(client):
     status, data = client.request(f"/api/sessions/{sid}/config", {"key": "compaction", "value": config})
     assert status == 200 and data["state"]["compaction"] == config
     controller = client.hub.controller(sid)
-    assert json.loads((controller.dir / "config.json").read_text(encoding="utf-8"))["compaction"] == config
+    assert json.loads((controller.dir / "config.json").read_text())["compaction"] == config
     controller.busy = True
     try:
         controller.configure("compaction", {"enabled": False})
@@ -387,3 +457,48 @@ def test_compaction_settings_defaults_validation_and_current_session(client):
     finally:
         controller.busy = False
     assert controller.agent.meta["model_calls"] == 0
+
+
+def test_windows_mcp_paths_and_quoted_assignments(monkeypatch):
+    monkeypatch.setattr(workbench.osutil, 'WINDOWS', True)
+    args, env = workbench.parse_mcp(r'C:\Demo\tool.exe "C:\Demo Project\测试.js" ""',
+                                    r'ROOT="C:\Demo Project" OUT=C:\temp\out')
+    assert args == [r'C:\Demo\tool.exe', r'C:\Demo Project\测试.js', '']
+    assert env == {'ROOT': r'C:\Demo Project', 'OUT': r'C:\temp\out'}
+    with pytest.raises(workbench.WorkbenchError, match='quotes'):
+        workbench.parse_mcp('tool', 'OUT="missing')
+
+
+def test_missing_git_bash_leaves_conversation_idle(client, monkeypatch):
+    from freehand.control import ControlError
+    controller = client.hub.controller(create(client))
+    with monkeypatch.context() as m:
+        m.setattr(workbench.osutil, 'WINDOWS', True)
+        m.setattr(workbench.osutil, 'find_bash', lambda: None)
+        with pytest.raises(ControlError, match='Git for Windows'):
+            controller.send('hello')
+    assert not controller.busy and not controller.asked() and not controller.agent.meta['model_calls']
+
+
+def test_windows_folder_and_editor_share_the_system_launcher(client, monkeypatch):
+    sid = create(client)
+    cwd = client.hub.cwd
+    file = cwd / 'some & notes.py'
+    file.write_text('pass\n')
+    calls = []
+    monkeypatch.setattr(workbench.osutil, 'WINDOWS', True)
+    monkeypatch.setattr(workbench.os, 'startfile', calls.append, raising=False)
+    monkeypatch.setattr(workbench.shutil, 'which', lambda app: r'C:\Tools\code.cmd')
+    monkeypatch.setattr(workbench, 'run', lambda cwd, args: calls.append(args))
+    assert post(client, 'open-folder', sid)[0] == 200
+    assert post(client, 'editor', sid, path=file.name, line=4)[0] == 200
+    assert calls == [str(cwd), f'"C:\\Tools\\code.cmd" --goto "{file}:4"']
+    (cwd / '100%.py').touch()
+    assert post(client, 'editor', sid, path='100%.py')[0] == 415
+
+
+def test_a_folder_outside_any_repository_is_said_to_be_one_rather_than_a_failure(client):
+    sid = create(client)
+    assert get(client, "git", sid) == (200, {"repo": False})
+    git(client.hub.cwd, "init", "-b", "main")
+    assert get(client, "git", sid)[1]["branch"] == "main"
